@@ -21,6 +21,8 @@
 - [PLQ110 设备方向与 Safari 自动旋转](progress/motion-11.md) · [方向锁与磁场基线](progress/motion-12.md)
 - [PLQ110 磁场校准](progress/motion-13.md) · [SSC 九轴姿态与定位待解决问题](progress/motion-14.md)
 - [PLQ110 环境光、接近与 AA605 自动亮度](progress/environment-14.md)
+- [PLQ110 电池与 USB 供电发布验收](progress/ace6-status.md#system03-电池与-usb-供电) · [GENI 采样](progress/battery-06.md) · [USB 热插拔](progress/battery-10.md) · [适配器与 Qmax](progress/battery-27.md) · [电池用量](progress/battery-22.md)
+- [PLQ110 原厂有线充电启动链](analysis/battery-29.md) · [电池健康恢复条件](progress/battery-26.md)
 - [APFS 冷用户页写入修复](analysis/apfs-cold-page-copy.md)
 - [AA605 面板关屏与唤醒取证](analysis/aa605-panel-power.md)
 - [功能待办](backlog/README.md)

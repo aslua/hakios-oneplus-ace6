@@ -14,6 +14,15 @@ QQ 球球人修复通过缓冲区完成状态决定何时可复用 Metal 缓冲�
 
 上表为源码迁移前的真机结果。源码重组的宿主结果见[构建与回归](source-migration.md)，历次 bring-up 记录见[设备文档](https://github.com/iidamie/hackios-xnu-kernel/blob/bb5596d4b187def95ebc5303380de9f4c45dfaa0/devices/ace6/README.md)。
 
+## System03 电池与 USB 供电
+
+- PLQ110 的 SN28Z729 使用原厂 GENI 硬件 I²C。在 23G90 上读取两路电芯电压、整包电压、SOC、学习满充 3191 mAh 和循环次数 374。五指返回后，Android 重新绑定原厂电量计。[GENI 与资源释放](battery-06.md) · [容量口径](battery-07.md)
+- 三次 USB 拔插均验证 IORegistry 和 IOPS 一同切换电源来源。后续实机核对 SDP 输入为 4.905 V、497 mA，整包 Qmax 3603 mAh 与原厂 Android 读数一致。[热插拔](battery-10.md) · [输入遥测与 Qmax](battery-27.md)
+- 打包入口 `--battery-telemetry` 选用 GENI 模式 3。显式模式 5 可读取真实 CHGR 状态。同一 SDP 口下，HakiOS 观察到输出禁用并发布 `Not charging`，Android 按原厂策略进入恒流。[只读状态](battery-28.md) · [原厂启动顺序](../analysis/battery-29.md)
+- `--battery-usage` 在驻留 System03 的 UFS 配置上恢复原厂 PowerLog 作业，有限 SMC 枚举使 Lite 能建立用量数据库。电池首页已真机显示原厂用量提示，历史用量、Extended 交接和电池健康详情待验。[用量验收](battery-22.md) · [电池健康待办](battery-26.md)
+
+稳定分支发布沿用上述 PLQ110 分项真机记录。本次合并通过 Clang 和 GCC 的 PMIC、SN28、GENI、IOKit、SMC 与启动参数宿主回归，以及 23G90 内核 101 个编译单元的完整构建。稳定分支组合按要求未重复上机。
+
 ## System03 显示刷新时序验收
 
 在 PLQ110（iOS 26.6.2，23G90）上用稳定分支候选完成一次 120 秒 RAM 启动，复用 System03、Boot、Stage1 和原有 Wi-Fi 固件。内核与用户态候选的源码树哈希和实际发布提交一致。`fb_scan` 在受支持的 120 Hz INTF1 模式默认启用，本次验收未开启长帧、GPU 提交和队列追踪。

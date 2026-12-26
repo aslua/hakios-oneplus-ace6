@@ -1,5 +1,11 @@
 # 一加 Ace 6 更新日志
 
+## System03 电池与 USB 供电
+
+- 通过 PLQ110 原厂 QUP GENI 硬件 I²C 读取 SN28Z729，发布双电芯与整包电压、SOC、学习满充容量及循环次数。两路 Qmax 均有效时按原厂口径发布整包 Qmax。
+- 通过 PMIC 通知及原厂 USB 输入状态及时更新电源来源，分别发布 USB 适配器类型和实际输入功率。只读 CHGR 状态由模式 5 显式启用。
+- 恢复电池首页用量数据的 PowerLog 启动链路。主动充电、历史用量曲线、PowerLog Extended 交接和电池健康详情仍待验收。[实机验证范围](docs/progress/ace6-status.md#system03-电池与-usb-供电)
+
 ## System03 环境光与自动亮度
 
 - 接入 PLQ110 前置环境光与接近传感器。光感通过 SSC 和 HID 送入 CoreBrightness，接近事件可触发熄屏和恢复。
