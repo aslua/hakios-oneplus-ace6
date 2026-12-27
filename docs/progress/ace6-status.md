@@ -16,12 +16,13 @@ QQ 球球人修复通过缓冲区完成状态决定何时可复用 Metal 缓冲�
 
 ## System03 电池与 USB 供电
 
-- PLQ110 的 SN28Z729 使用原厂 GENI 硬件 I²C。在 23G90 上读取两路电芯电压、整包电压、SOC、学习满充 3191 mAh 和循环次数 374。五指返回后，Android 重新绑定原厂电量计。[GENI 与资源释放](battery-06.md) · [容量口径](battery-07.md)
-- 三次 USB 拔插均验证 IORegistry 和 IOPS 一同切换电源来源。后续实机核对 SDP 输入为 4.905 V、497 mA，整包 Qmax 3603 mAh 与原厂 Android 读数一致。[热插拔](battery-10.md) · [输入遥测与 Qmax](battery-27.md)
-- 打包入口 `--battery-telemetry` 选用 GENI 模式 3。显式模式 5 可读取真实 CHGR 状态。同一 SDP 口下，HakiOS 观察到输出禁用并发布 `Not charging`，Android 按原厂策略进入恒流。[只读状态](battery-28.md) · [原厂启动顺序](../analysis/battery-29.md)
-- `--battery-usage` 在驻留 System03 的 UFS 配置上恢复原厂 PowerLog 作业，有限 SMC 枚举使 Lite 能建立用量数据库。电池首页已真机显示原厂用量提示，历史用量、Extended 交接和电池健康详情待验。[用量验收](battery-22.md) · [电池健康待办](battery-26.md)
+PLQ110、System03（iOS 26.6.2，23G90）已验证 GENI 硬件 I²C 的双电芯和整包电压、SOC、容量、循环次数与 Qmax，以及 PMIC 通知驱动的 USB 供电切换。电池首页可结束初始加载并显示原厂用量提示。[电量计验收](battery-27.md) · [电池用量](battery-22.md)
 
-稳定分支发布沿用上述 PLQ110 分项真机记录。本次合并通过 Clang 和 GCC 的 PMIC、SN28、GENI、IOKit、SMC 与启动参数宿主回归，以及 23G90 内核 101 个编译单元的完整构建。稳定分支组合按要求未重复上机。
+SDP 充电使用 `ace6_battmgr=7`，由 `--battery-sdp-policy` 打包入口选择。原厂电池认证、CV 记录、温度分区和 ICL/FCC/FV 投票共同决定启动资格，逐笔确认 PMIC SET，并以 CHGR 与实际寄存器读回核验。已验证冷启动、拔插恢复、500 mA ICL、600 mA 硬件 FCC 和 IOPS `Charging`。对应样本的 FV 请求为每电芯 4510 mV。[硬件限值与输出位](battery-51.md)
+
+ADC5 双路温感保留原厂 mailbox、中断、等待窗口和状态清除语义。后台限流 callout 会导致有效读数被时限拒收或在下一次执行前过期，现已改用普通内核执行组。修复后约 231 s 持续插线的保留快照未再观察到此前误停，重插后等待新代次双路样本再恢复输出。USB 双向各 65,536 字节、Wi-Fi 和 Android 电量计重新绑定通过。本轮末尾的手势、刷盘日志和最终采样计数未保留。[根因](../analysis/battery-52.md) · [真机验收](battery-53.md)
+
+稳定源码通过 Clang/GCC ASan／UBSan 宿主回归和 104／104 单元完整内核构建。完整 CC 关断／放电保护执行链、物理过热恢复、充满和用户暂停界面、其他充电协议、历史用量曲线及 PowerLog Extended 交接仍待验证。电池健康详情恢复保持待办。[后续事项](../backlog/README.md)
 
 ## System03 显示刷新时序验收
 
