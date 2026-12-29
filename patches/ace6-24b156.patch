@@ -1,0 +1,2770 @@
+diff --git a/common/darwin/tools/mkimage27.py b/common/darwin/tools/mkimage27.py
+new file mode 100644
+index 0000000..705441c
+--- /dev/null
++++ b/common/darwin/tools/mkimage27.py
+@@ -0,0 +1,744 @@
++#!/usr/bin/env python3
++"""The Darwin 26 system image (the RAM disk /dev/md0 the loader stages), arm64e code made runnable on a
++phone's ARMv8.2 cores: every arm64e Mach-O goes through pacstrip, the dyld shared cache is the one
++pacstrip rewrote (darwin26/dyld-strip).
++
++usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--metal] OUT.apfs      (IOS: the unpacked IPSW, default ios27 beside the
++                                                              repository; darwin/tools/unpack.sh)
++
++  --min   only what proves the user space runs: launchd, dyld, the cache and a few programs of /bin
++          and /usr/bin; the rest of the system is left out
++  --native-arm64e  keep the IPSW's original Mach-O files and signed dyld cache files for a native PAC kernel
++  (default) the files select-system.py chooses (the rules of 16.5's image), applied to iOS 26/27
++  --prune the same, smaller for 6 GB of RAM (Documentation/ram-budget.md, scenario B): .loctable string
++          tables cut to English and Base, the heavy apps nothing at boot needs and the poster apps
++          left out, and Fonts/AppFonts
++  --metal with the system's Metal libraries (.metallib), which select-system.py leaves out, for a boot
++          with metal=1: CoreAnimation, Core Image and Metal Performance Shaders read their shaders from
++          them (the machine-learning ones excepted: METAL_LEFT_OUT). About 0.3 GB more: an image for the
++          flash (darwin/tools/darwin-write.py), past what one fastboot download takes into RAM; and so with
++          the frameworks' resources whole as well (flash_resource: models, tables; 2.6 GB more)
++
++/System/Library/Extensions/HakiosMetal.bundle leads to /hakios/lib/HakiosMetal.bundle, the plug-in Metal opens
++when the kernel names it (boot-arg metal=1; components/metal/plugin/plugin, built by darwin/userland/metal.sh into the small image).
++
++/sbin/launchd is our stage0 ($OBJ/stage0, which darwin/userland/root26-darwin.sh builds: it mounts the small image
++on /hakios and runs its init), the real one /sbin/launchd.darwin. With LAUNCHDAEMONS=DIR (darwin/userland/root26-darwin.sh writes $IOS/jobs26)
++the jobs are in /System/Library/LaunchDaemons itself and in the launchd job cache
++System/Library/xpc/launchd.plist; without it /System/Library/LaunchDaemons leads to /hakios/LaunchDaemons,
++as on 16.5 (enough for the restore-mode boot of the first probes, not for a normal one).
++
++PACSTRIP=FILE: the pacstrip the arm64e files go through, by default arch/arm64/tools/pacstrip (darwin/userland/env.sh builds it).
++RAM_ROOT_LIMIT=BYTES: size limit for a board with a separate resident-root transport (default: 0xffffffff).
++"""
++import importlib.util
++import os
++import plistlib
++import re
++import shutil
++import struct
++import subprocess
++import uuid
++import sys
++from concurrent.futures import ThreadPoolExecutor
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++REPO = os.path.dirname(os.path.dirname(HERE))
++I = os.environ.get('IOS') or os.environ.get('DARWIN_FW') or os.path.join(os.path.dirname(REPO), 'ios27')  # the unpacked IPSW
++ROOT = I + '/rootfs'
++CACHE = I + '/dyld-strip'
++OBJ = os.environ.get('OBJ') or I + '/obj'           # what darwin/userland/root26-darwin.sh built: stage0
++APFS = REPO + '/tools/apfs/mkapfs.py'
++PACSTRIP = os.environ.get('PACSTRIP') or REPO + '/arch/arm64/tools/pacstrip'    # (darwin/userland/env.sh builds it)
++WORK = os.environ.get("WORK", I + "/image-tree")
++CACHE_DIR = 'System/Cryptexes/OS/System/Library/Caches/com.apple.dyld'
++# ipsw's address-to-symbol caches (ipsw macho a2s, ipsw dyld a2s), which it leaves beside the binary it was asked
++# about: not Darwin's, and never for the phone
++A2S = '.a2s'
++IMAGE_ROOT = 'hakios'                            # where stage0 mounts the small image
++STAGE0 = os.environ.get('STAGE0') or OBJ + '/stage0'
++
++
++def stage0_root(path=STAGE0):
++    """The directory the stage0 at path mounts the small image on: the one it runs init from
++    ("/NAME/sbin/init" in it). A stage0 built from an older tree may say another name than IMAGE_ROOT;
++    the system volume then gives that name as a link to IMAGE_ROOT, so it mounts the image there and its
++    paths lead there."""
++    try:
++        with open(path, 'rb') as f:
++            found = re.search(rb'\x00/([A-Za-z0-9_.-]+)/sbin/init\x00', f.read())
++    except OSError:
++        return IMAGE_ROOT
++    return found.group(1).decode() if found else IMAGE_ROOT
++
++MIN_FILES = ['usr/lib/dyld', 'sbin/launchd', 'bin/ps', 'bin/df', 'usr/bin/uname', 'usr/bin/sw_vers',
++             'usr/bin/id', 'usr/bin/true', 'usr/sbin/sysctl', 'usr/libexec/xpcproxy',
++             'System/Library/CoreServices/SystemVersion.plist']
++
++
++# Only the apps that cannot work here or must not run are left out; the --metal image goes to the flash, which
++# has no 4 GiB download limit, so the user apps that merely take space (Maps, Music, Books, Podcasts, News,
++# AppleTV, Freeform, Journal, Fitness, Games) are KEPT and registered (uicache -a at boot, root26-ios.sh).
++# Still pruned: Bridge (Apple Watch companion), SOSBuddy and Diagnostics (no cellular/field diagnostics),
++# SequoiaTranslator (Translate), ContinuityCaptureShieldUI. Setup (the setup assistant, "Hello") is kept since Metal
++# draws it: SpringBoard shows it with boot-arg setup=1 on a new data volume (userland/src/inject26.c).
++PRUNED_APPS = ('Bridge', 'SOSBuddy', 'Diagnostics', 'DiagnosticsService', 'SequoiaTranslator',
++               'ContinuityCaptureShieldUI')
++# What cannot work on this phone and is big (Darwin 27's image is 4.59 GB with the rules above, over the
++# 4 GiB - 1 that fastboot can send in one download): the RAW camera's neural networks, Metal portrait
++# filters, the A13 camera ISP's firmware, DriverKit
++# drivers (this kernel loads none), and frameworks whose code is in the shared cache while their resources
++# serve hardware or services not here (Apple Intelligence, camera effects, iWork document previews, the App
++# Store in Messages).
++PRUNED_PATHS = ('System/Library/CoreServices/RawCamera.bundle/RawSFD/',
++                'System/Library/CoreServices/RawCameraSupport.bundle/PlugIns.assets',
++                'System/Library/Isp/', 'System/Library/DriverExtensions/',
++                'System/Library/Messages/iMessageBalloons/ASMessagesProvider.bundle/')
++PRUNED_METALLIB_DIRS = ('System/Library/CoreImage/PortraitFilters.cifilter/',)
++PRUNED_FRAMEWORK_RESOURCES = ('System/Library/PrivateFrameworks/iWorkImport.framework/',
++                              'System/Library/PrivateFrameworks/IntelligenceFlowPlannerSupport.framework/',
++                              'System/Library/PrivateFrameworks/CameraEffectsKit.framework/')
++EMOJI = 'System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc'
++# What select-system.py (16.5's rules: framework resources up to SMALL) leaves out and Darwin 27 cannot
++# do without: linkd dies at its start without the App Intents schema database ("AppIntentSchemas/
++# Database.swift:80: Fatal error: Failed to open database connection: databaseFileMissing"); and
++# QuartzCore's shader resource stays beside its bundle, even with hardware graphics disabled.
++KEPT_FILES = ('System/Library/PrivateFrameworks/AppIntentSchemas.framework/AppIntentSchemas.sqlite',
++              'System/Library/Frameworks/QuartzCore.framework/default.metallib')
++LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
++# METAL=1: what the Metal driver (components/metal/src/metal_driver.m) needs that the rules above leave out. SpringBoard
++# makes an MPSImageGaussianBlur (Siri's orb) as soon as Metal has a device, and MetalPerformanceShaders asserts
++# without its kernels' libraries ("metallib not found: default.metallib for identifier
++# com.apple.MetalPerformanceShaders.MPSImage", Darwin 27 under QEMU). 56 MB before compression, with RenderBox's.
++# RenderBox (SwiftUI's renderer, in SpringBoard and iconservicesagent among others) draws with Metal as well and
++# aborts without its own shaders (Darwin 27 under QEMU, once MPS had its libraries).
++MPS = 'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/'
++METAL_FILES = tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPSCore', 'MPSImage', 'MPSFunctions')) + \
++    tuple(f'System/Library/PrivateFrameworks/RenderBox.framework/{name}.metallib' for name in ('default', 'archive'))
++# --metal: the Metal libraries that stay out all the same, 0.26 GB of machine learning's and the GPU tools' that
++# nothing on the screen draws with (GESS's MLX, Espresso, MPS's graph and neural network kernels, the GPU trace
++# replayer)
++METAL_LEFT_OUT = ('System/Library/PrivateFrameworks/GESS.framework/', 'System/Library/PrivateFrameworks/Espresso.framework/',
++                  'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNDArray.framework/',
++                  'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNeuralNetwork.framework/',
++                  'System/Library/PrivateFrameworks/GPUToolsReplay.framework/')
++METAL = False
++# --metal is the image for the flash, with 8.4 GB of room (SYSTEM_END) rather than a RAM disk's: there the frameworks'
++# resources go in whole -- the machine-learning models, the .bin and .dat tables and whatever is bigger than SMALL,
++# which select-system.py leaves out for the RAM disk -- but for sound and video and other languages' strings (about
++# 2.6 GB more, 7.4 GB in all). Programs open them and stop when they are not there: MessagesBlastDoor, the sandbox
++# every incoming message is parsed in, aborted at each start without its categorization model (MCCKitCategorization's
++# BlackPearl.mlpackage weight.bin, 3.2 MB, left out as a model), and fileindexerd read no FileProvider defaults
++# (default_factors_COREOS_FPFS_*_fbs.bin, 2 and 16 KB, left out as .bin). The applications' models likewise (5 MB).
++FLASH_LEFT_OUT_EXT = ('.mov', '.mp4', '.m4a', '.caf', '.wav', '.aiff', '.pcm', '.heic')
++# ... and of the parts of /System/Library select-system.py leaves out for the RAM disk (SKIP_SYSTEM_LIBRARY), those that
++# are small, 0.4 GB together. The notification bundles among them: safetyalertsd makes its settings from the strings of
++# UserNotifications/Bundles/com.apple.safetyalerts.gen.bundle, and without the bundle a nil went into a dictionary and it
++# aborted at every start. The system placeholders too (AppPlaceholders, 80 MB): installd registers one with LaunchServices
++# for every application of the system that can be deleted and downloaded again, installed or not, and iOS 27's
++# wallpapers are such applications (Astronomy is AegirProxyApp, Emoji EmojiPoster, Color GradientPoster). PosterBoard
++# takes an application with no placeholder for an old one that is installed only while one of its wallpapers is in use:
++# the gallery had every one of them "not installed", a Get button, out of Featured, the previews never shown (29.11).
++# Still out: the language data and preinstalled assets (0.8 GB each), the watch faces (0.4 GB), the sounds (AUDIO
++# excepted).
++FLASH_SYSTEM_LIBRARY = tuple(f'System/Library/{name}/' for name in (
++    'UserNotifications', 'Assistant', 'AccessibilityBundles', 'VideoProcessors', 'ScreenReader', 'Photos',
++    'Carrier Bundles', 'NanoPreferenceBundles', 'ImagingNetworks', 'ProductDocuments', 'AppPlaceholders'))
++
++
++def flash_resource(sel, rel):
++    """--metal: a framework's resource (or an application's model) the flash has room for, beyond select-system.py"""
++    lproj = re.search(r'/([^/]+)\.lproj/', rel)
++    if lproj and lproj.group(1) not in sel.KEEP_LANG:
++        return False
++    if rel.startswith('Applications/'):
++        return '.mlmodelc/' in rel
++    if rel.startswith(FLASH_SYSTEM_LIBRARY):
++        return True
++    return rel.startswith(sel.FRAMEWORKS) and not rel.endswith('.metallib') and \
++        not rel.lower().endswith(FLASH_LEFT_OUT_EXT)
++
++
++def pruned(rel):
++    if rel.startswith('Applications/'):
++        app = rel.split('/')[1]
++        return app.endswith('PosterApp.app') or app[:-len('.app')] in PRUNED_APPS
++    if rel.startswith(PRUNED_PATHS):
++        return True
++    if rel.startswith(PRUNED_METALLIB_DIRS) and rel.endswith('.metallib'):
++        return True
++    if rel.startswith(PRUNED_FRAMEWORK_RESOURCES) and not rel.endswith('/Info.plist'):
++        return True
++    return rel.startswith('System/Library/Fonts/AppFonts/')
++
++
++def trim_emoji():
++    """the emoji font with the strikes the screen uses only (userland/tools/font_trim.py, as 16.5)"""
++    path = os.path.join(WORK, EMOJI)
++    if not os.path.isfile(path):
++        return
++    tmp = path + '.trim'
++    subprocess.run([sys.executable, REPO + '/userland/tools/font_trim.py', 'emoji', path, tmp], check=True)
++    os.replace(tmp, path)       # the file in WORK is a hard link to the rootfs: replaced, not written through
++
++
++def trim_loctable(src, dst):
++    """a .loctable with only the English and Base localizations (and its Loc* keys); False if it is not one"""
++    import plistlib
++    try:
++        with open(src, 'rb') as f:
++            table = plistlib.load(f)
++    except Exception:
++        return False
++    if not isinstance(table, dict):
++        return False
++    # The language is the part before a '~' device-idiom suffix: an InfoPlist.loctable keys its English
++    # by 'en~iphone', not 'en' (MobilePhone, Preferences), and an exact match against LOCTABLE_KEEP drops
++    # it -- which left the Phone's long-press shortcut titles showing their keys (OPEN_RECENTS) because
++    # the English InfoPlist strings were gone. Keep a key when its base language is one we keep.
++    kept = {k: v for k, v in table.items()
++            if k.split('~', 1)[0] in LOCTABLE_KEEP or k.startswith('Loc')}
++    with open(dst, 'wb') as f:
++        plistlib.dump(kept, f, fmt=plistlib.FMT_BINARY)
++    shutil.copystat(src, dst)
++    return True
++
++
++PRUNE = False
++NATIVE_ARM64E = False
++
++
++def is_arm64e_macho(path):
++    try:
++        with open(path, 'rb') as f:
++            head = f.read(4096)
++    except OSError:
++        return False
++    if len(head) < 32:
++        return False
++    magic = struct.unpack_from('<I', head)[0]
++    if magic == 0xfeedfacf:
++        cputype, subtype = struct.unpack_from('<ii', head, 4)
++        return cputype == 0x0100000c and (subtype & 0xff) == 2
++    if struct.unpack_from('>I', head)[0] in (0xcafebabe, 0xcafebabf):
++        count = struct.unpack_from('>I', head, 4)[0]
++        big = struct.unpack_from('>I', head)[0] == 0xcafebabf
++        size = 32 if big else 20
++        # (as many entries as were read: a Java class file has this magic too, with its version where the count is)
++        for i in range(min(count, 16, (len(head) - 8) // size)):
++            cputype, subtype = struct.unpack_from('>ii', head, 8 + i * size)
++            if cputype == 0x0100000c and (subtype & 0xff) == 2:
++                return True
++    return False
++
++
++def selection(minimal):
++    if minimal:
++        chosen = [(rel, ROOT + '/' + rel) for rel in MIN_FILES if os.path.isfile(ROOT + '/' + rel)]
++        for dp, dn, fns in os.walk(ROOT + '/private/etc'):     # the user database, and the rest of /etc
++            for fn in fns:
++                full = os.path.join(dp, fn)
++                if os.path.isfile(full) and not os.path.islink(full):
++                    chosen.append((full[len(ROOT) + 1:], full))
++        return chosen
++    spec = importlib.util.spec_from_file_location('sel', HERE + '/select-system.py')
++    sel = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(sel)
++    # A launchd job is not usable without its executable. Framework-hosted daemons and large
++    # /usr programs otherwise fall through the 16.5 resource-size limits and leave clients waiting.
++    kept_files = set(KEPT_FILES)
++    if os.environ.get('METAL'):
++        kept_files.update(METAL_FILES)
++    jobs = os.environ.get('LAUNCHDAEMONS')
++    if jobs:
++        for name in sorted(os.listdir(jobs)):
++            if not name.endswith('.plist'):
++                continue
++            with open(os.path.join(jobs, name), 'rb') as f:
++                job = plistlib.load(f)
++            program = job.get('Program') or (job.get('ProgramArguments') or [None])[0]
++            if program and program.startswith('/') and not program.startswith((f'/{IMAGE_ROOT}/', f'/{stage0_root()}/')):
++                kept_files.add(program[1:])
++    chosen = []
++    for dp, dn, fns in os.walk(ROOT):
++        for fn in fns:
++            full = os.path.join(dp, fn)
++            if os.path.islink(full) or not os.path.isfile(full) or fn.endswith(A2S):
++                continue
++            rel = full[len(ROOT) + 1:]
++            if rel.startswith(sel.STAGED_APPS):
++                rel = 'Applications/' + rel[len(sel.STAGED_APPS):]
++            elif rel.startswith('private/var/'):
++                continue
++            if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
++                    (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)) or \
++                    (METAL and flash_resource(sel, rel)):
++                chosen.append((rel, full))
++    for sub, prefix, skip in (('os', 'System/Cryptexes/OS/', ('System/Library/Caches/com.apple.dyld/', 'System/DriverKit/')),
++                              ('app', 'System/Cryptexes/App/', ())):
++        base = f'{I}/cryptex/{sub}'
++        for dp, dn, fns in os.walk(base):
++            for fn in fns:
++                full = os.path.join(dp, fn)
++                if os.path.islink(full) or not os.path.isfile(full) or fn == '.done' or fn.endswith(A2S):
++                    continue
++                rel = full[len(base) + 1:]
++                if not rel.startswith(skip):
++                    chosen.append((prefix + rel, full))
++    return chosen
++
++
++def native_cryptexes():
++    """Use the preboot paths referenced by the original system's Cryptex links."""
++    preboot = os.path.join(WORK, 'private/preboot/Cryptexes')
++    os.makedirs(preboot, exist_ok=True)
++    for name in ('OS', 'App'):
++        base = os.path.join(I, 'cryptex', name.lower())
++        current = os.path.join(WORK, 'System/Cryptexes', name)
++        target = os.path.join(preboot, name)
++        if os.path.isdir(current) and not os.path.islink(current):
++            os.rename(current, target)
++        else:
++            os.makedirs(target)
++        if os.path.islink(current):
++            os.unlink(current)
++        os.symlink(os.path.relpath(target, os.path.dirname(current)), current)
++        for folder, dirs, files in os.walk(base):
++            for entry in dirs + files:
++                source = os.path.join(folder, entry)
++                if os.path.islink(source):
++                    dest = os.path.join(target, os.path.relpath(source, base))
++                    os.makedirs(os.path.dirname(dest), exist_ok=True)
++                    if not os.path.lexists(dest):
++                        os.symlink(os.readlink(source), dest)
++
++    # dyld falls back to this path when ignition has no Preboot volume to mount.
++    cache = os.path.join(WORK, 'System/Library/Caches/com.apple.dyld')
++    target = os.path.join(preboot, 'OS/System/Library/Caches/com.apple.dyld')
++    if not os.path.lexists(cache):
++        os.makedirs(os.path.dirname(cache), exist_ok=True)
++        os.symlink(os.path.relpath(target, os.path.dirname(cache)), cache)
++
++    exclave = os.path.join(I, 'cryptex/exclave')
++    if os.path.ismount(os.path.realpath(exclave)):
++        target = os.path.join(preboot, 'ExclaveOS')
++        shutil.copytree(exclave, target, symlinks=True, ignore=shutil.ignore_patterns('.done'))
++        link = os.path.join(WORK, 'System/Cryptexes/ExclaveOS')
++        if not os.path.lexists(link):
++            os.symlink(os.path.relpath(target, os.path.dirname(link)), link)
++
++
++def english_lprojs():
++    """
++    The English LANGUAGE.lproj directories of the bundles that went in, made where they are missing. Since iOS
++    16 most bundles keep every language's strings in one .loctable file, and the .lproj directories beside it are
++    empty: they are only how CoreFoundation knows which languages the bundle has. A walk of files never meets
++    an empty directory, so they were not in the image, and every string of such a bundle came out as its key --
++    SpringBoard's low battery alert said LOW_BATT_TITLE, ENABLE_LOW_POWER and CLOSE (select-system.py made
++    them for 16.5's image: KEEP_LANG).
++    """
++    keep = ('en', 'Base', 'English', 'en_US', 'en_GB')
++    made = 0
++    for dp, dn, fns in os.walk(ROOT):
++        for name in dn:
++            if not name.endswith('.lproj') or name[:-len('.lproj')] not in keep:
++                continue
++            full = os.path.join(dp, name)
++            if os.path.islink(full):
++                continue
++            rel = full[len(ROOT) + 1:]
++            if rel.startswith('private/var/staged_system_apps/'):
++                rel = 'Applications/' + rel[len('private/var/staged_system_apps/'):]
++            elif rel.startswith('private/var/'):
++                continue
++            bundle = os.path.join(WORK, os.path.dirname(rel))
++            dst = os.path.join(WORK, rel)
++            if os.path.isdir(bundle) and not os.path.lexists(dst):
++                os.makedirs(dst)
++                made += 1
++    return made
++
++
++def device_target(target):
++    """a link's target as the phone resolves it: the extraction wrote 190 of the IPSW's absolute links with this
++    machine's path to the rootfs in front (/home/.../ios27/rootfs/System/...), which on the phone is nothing --
++    /System/Library/LocationBundles/MercuryPosterExtension.appex among them, and locationd, asked for authorization in
++    that bundle's name, failed CLAppMonitor's assert `bundle != nullptr` and died (the wallpaper gallery's crashes)"""
++    if target == ROOT or target.startswith(ROOT + '/'):
++        return target[len(ROOT):] or '/'
++    return target
++
++
++def links(minimal):
++    """the symbolic links of the root filesystem (all of them: they cost nothing)"""
++    out = []
++    for dp, dn, fns in os.walk(ROOT):
++        for name in dn + fns:
++            full = os.path.join(dp, name)
++            if os.path.islink(full):
++                rel = full[len(ROOT) + 1:]
++                if minimal and '/' in rel and not rel.startswith(('usr/lib/', 'System/Library/Frameworks/')):
++                    continue
++                out.append((rel, device_target(os.readlink(full))))
++    return out
++
++
++def place(item):
++    rel, src = item
++    dst = os.path.join(WORK, rel)
++    os.makedirs(os.path.dirname(dst), exist_ok=True)
++    if os.path.lexists(dst):
++        os.remove(dst)
++    if PRUNE and rel.endswith('.loctable') and trim_loctable(src, dst):
++        return 0
++    if not NATIVE_ARM64E and is_arm64e_macho(src):
++        r = subprocess.run([PACSTRIP, 'macho', src, dst], capture_output=True, text=True)
++        if r.returncode != 0:
++            raise RuntimeError(f'pacstrip {rel}: {r.stderr.strip()}')
++        shutil.copymode(src, dst)
++        return 1
++    # A hard link where it can be one, as the cache's files are (main()): the tree is a few GB of files the
++    # image builder only reads, and the edits below (trim_emoji, default_wallpaper) replace a file rather
++    # than write through it. A copy where the rootfs is on another file system.
++    try:
++        os.link(src, dst)
++    except OSError:
++        if not os.access(src, os.R_OK) and os.stat(src).st_size == 0:
++            open(dst, "xb").close()
++            shutil.copystat(src, dst)
++        else:
++            shutil.copy2(src, dst)
++    return 0
++
++
++# The Stripe collection: the colours there are, each drawn by CoreAnimation layers for any screen class
++STRIPE_COLLECTION = '2939274C-F444-4AA8-806E-6E3FAFBA79B1'
++STRIPE = {'green': 7365, 'yellow': 7370, 'orange': 7375, 'red': 7380, 'purple': 7385, 'blue': 7390, 'black': 7395}
++
++
++def wallpaper_identifier(name):
++    """the Stripe wallpaper named NAME (a colour of STRIPE, or its number)"""
++    name = name.strip().lower()
++    if name in STRIPE:
++        return STRIPE[name]
++    if name.isdigit() and int(name) in STRIPE.values():
++        return int(name)
++    raise SystemExit(f"WALLPAPER={name}: one of {', '.join(STRIPE)}")
++
++
++# The screen class the window server draws (MiniIOMobileFramebuffer: 1125 x 2436, an iPhone X's), and the one the
++# IPSW's own wallpapers are made for (iPhone12,1: 828 x 1792)
++SCREEN_CLASS = '375w-812h@3x~iphone'
++IPSW_CLASS = '414w-896h@2x~iphone'
++
++
++def stock_wallpapers():
++    """
++    The IPSW's own wallpapers, the default among them (DefaultWallpapers~iphone.plist: 7565, "iOS 17"), offered for
++    the screen class drawn here: each bundle made for IPSW_CLASS gets a twin for SCREEN_CLASS beside it -- the same
++    files (hard links), named for that class, its Wallpaper.plist saying so. WallpaperKit takes a wallpaper only for
++    its own screen class ("no compatible wallpaper" for the iPhone 11's on this one, and PosterBoard's fallback was
++    black); the layered animations scale to the screen.
++    """
++    import plistlib
++
++    root = os.path.join(WORK, 'Library/Wallpaper/Collections')
++    made = 0
++    for collection in sorted(os.listdir(root)) if os.path.isdir(root) else []:
++        walls = os.path.join(root, collection, 'Wallpapers')
++        if not os.path.isdir(walls):
++            continue
++        for name in sorted(os.listdir(walls)):
++            if IPSW_CLASS not in name or not name.endswith('.wallpaper'):
++                continue
++            src, dst = os.path.join(walls, name), os.path.join(walls, name.replace(IPSW_CLASS, SCREEN_CLASS))
++            if os.path.exists(dst):
++                continue
++            for top, _, files in os.walk(src):
++                here = os.path.join(dst, os.path.relpath(top, src).replace(IPSW_CLASS, SCREEN_CLASS))
++                os.makedirs(here, exist_ok=True)
++                for f in files:
++                    target = os.path.join(here, f.replace(IPSW_CLASS, SCREEN_CLASS))
++                    if f == 'Wallpaper.plist' and top == src:
++                        with open(os.path.join(top, f), 'rb') as h:
++                            meta = plistlib.load(h)
++                        meta['logicalScreenClass'] = SCREEN_CLASS
++
++                        def renamed(v):
++                            if isinstance(v, dict):
++                                return {k: renamed(x) for k, x in v.items()}
++                            return v.replace(IPSW_CLASS, SCREEN_CLASS) if isinstance(v, str) else v
++                        meta['assets'] = renamed(meta.get('assets', {}))
++                        with open(target, 'wb') as h:
++                            plistlib.dump(meta, h)
++                    else:
++                        try:
++                            os.link(os.path.join(top, f), target)
++                        except OSError:
++                            shutil.copy2(os.path.join(top, f), target)
++            made += 1
++    print(f'mkimage26: the stock wallpapers for {SCREEN_CLASS}: {made}')
++
++
++def default_wallpaper():
++    """(WALLPAPER=COLOUR: the default wallpaper a Stripe one instead of the stock one, as before Metal)
++    The wallpaper Darwin gives a new device, one it can draw here. DefaultWallpapers~iphone.plist names
++    7565 (collection "Darwin 17"), whose files are for the iPhone 11's screen class (414w-896h@2x) only,
++    and pictures in HEIC; the display here is 375w-812h@3x, WallpaperKit finds "no compatible
++    wallpaper" and PosterBoard falls back to a Mercury poster, which draws with Metal: a black screen.
++    The Stripe wallpapers are drawn by CoreAnimation layers for any screen class: Stripe Yellow (7370),
++    or the colour WALLPAPER= names (green, yellow, orange, red, purple, blue, black). (The file in WORK
++    is a hard link to the extracted rootfs: replaced, not written through.)
++    """
++    import plistlib
++
++    identifier = wallpaper_identifier(os.environ.get('WALLPAPER', 'yellow'))
++    path = os.path.join(WORK, 'Library/Wallpaper/DefaultWallpapers~iphone.plist')
++    with open(path, 'rb') as f:
++        defaults = plistlib.load(f)
++    defaults['default'] = {'wallpaperIdentifier': identifier, 'collectionIdentifier': STRIPE_COLLECTION}
++    os.remove(path)
++    with open(path, 'wb') as f:
++        plistlib.dump(defaults, f)
++    print(f'mkimage26: the default wallpaper is Stripe {identifier}')
++
++
++JB = os.environ.get('JB') or REPO + '/components/tweaks/jb/root/var/jb'
++# what Sileo moves, copies and removes files with as root, from /bin (userland/build.sh's SILEO_BIN)
++SILEO_BIN = ('chmod', 'cp', 'mkdir', 'mv', 'rm')
++
++
++def package_prefix():
++    """
++    The package manager's prefix, when components/tweaks/tools/mk-jb.sh has fetched one (JB=DIR for another, JB=0 for none):
++    the Procursus bootstrap with Sileo and ElleKit in it, as /jb, which init grafts onto /private/var/jb at every
++    boot (init/init.c; var_store leaves it out). Its applications are system applications here, in
++    /Applications, where LaunchServices finds them by itself; and /bin gets the five programs Sileo runs from
++    there as root, which iOS's /bin (df and ps) has not: without them every package Sileo downloaded stopped
++    short of apt's archives ("Unable to fetch some archives"), as on 16.5.
++    """
++    if os.environ.get('JB') == '0' or not os.path.isdir(JB):
++        return
++    import glob
++
++    dst = os.path.join(WORK, 'jb')
++    shutil.copytree(JB, dst, symlinks=True)
++    apps = []
++    for app in sorted(glob.glob(os.path.join(dst, 'Applications', '*.app'))):
++        shutil.copytree(app, os.path.join(WORK, 'Applications', os.path.basename(app)), symlinks=True)
++        apps.append(os.path.basename(app))
++    os.makedirs(os.path.join(WORK, 'bin'), exist_ok=True)
++    for name in SILEO_BIN:
++        link = os.path.join(WORK, 'bin', name)
++        if not os.path.lexists(link):
++            os.symlink('/var/jb/usr/bin/' + name, link)
++    files = sum(len(f) + len(d) for _, d, f in os.walk(dst))
++    print(f'mkimage26: the package manager\'s prefix as /jb ({files} entries), {", ".join(apps) or "no applications"} '
++          f'in /Applications, /bin/{{{",".join(SILEO_BIN)}}} into it')
++
++
++def modem_firmware():
++    """
++    MODEM_FW=DIR: the phone's modem firmware as /fw of the image, where the modem driver (boot-arg modem=1,
++    drivers/board/mpss.c) reads it: DIR/image is the phone's /vendor/firmware_mnt/image (with
++    /vendor/firmware's yupik_ipa_fws.* put in it), served to the modem over TFTP as /fw/image, and the modem's own
++    image, modem.mdt and its segments, is /fw/modem.* as well (85 MB: too much for the small image). The phone's
++    own files (firmware/BOARD/, never published).
++    """
++    src = os.environ.get('MODEM_FW')
++    if not src:
++        return
++    image = os.path.join(src, 'image')
++    if not os.path.isfile(os.path.join(image, 'modem.mdt')):
++        raise SystemExit(f'mkimage26: MODEM_FW={src} has no image/modem.mdt (the phone\'s /vendor/firmware_mnt/image)')
++    dst = os.path.join(WORK, 'fw')
++    shutil.copytree(image, os.path.join(dst, 'image'))
++    for name in sorted(os.listdir(image)):
++        if name.startswith('modem.'):
++            shutil.copy2(os.path.join(image, name), os.path.join(dst, name))
++    size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(dst) for f in fs)
++    print(f'mkimage26: the modem\'s firmware as /fw ({size / 1e6:.0f} MB)')
++
++
++def angels_placed():
++    """
++    The names of the jobs that are launch angels (System/Library/LaunchAngels of the IPSW), which go back to that
++    directory of the image instead of LaunchDaemons, and into the job cache by that directory's path (write_job_cache).
++    launchd starts an angel in the user's domain (osservice<com.apple.PosterBoard(501)> on an iPhone); as a system
++    daemon PosterBoard was a process FrontBoard did not know, and the lock screen's poster switcher, an application
++    scene of it, ended SpringBoard ("process was nil" in -[SBApplicationSceneUpdateTransaction
++    _notifyObserversOfClientConnection:]). LAUNCHANGELS=0: none, every job a daemon as before.
++    """
++    if os.environ.get('LAUNCHANGELS', '1') != '1':
++        return set()
++    src = ROOT + '/System/Library/LaunchAngels'
++    return {name for name in os.listdir(src) if name.endswith('.plist')} if os.path.isdir(src) else set()
++
++
++def write_job_cache(jobs):
++    """
++    System/Library/xpc/launchd.plist with our jobs. On a normal (not restore) boot launchd takes its jobs
++    from this cache, which the boot task launchd_cache_loader hands it (RequireSuccess: without the file
++    the boot ends). The cache is Apple's, with its LaunchDaemons replaced by ours; the boot-arg
++    launchd_unsecure_cache=/System/Library/xpc/launchd.plist has it taken without the .sig and AMFI's
++    trust cache, which this kernel has not got.
++    """
++    with open(ROOT + '/System/Library/xpc/launchd.plist', 'rb') as f:
++        cache = plistlib.load(f)
++    daemons = {}
++    angels = angels_placed()
++    for name in sorted(os.listdir(jobs)):
++        if name.endswith('.plist'):
++            # (an angel is in the same dictionary, by its own directory's path: that path is what launchd
++            # knows an angel by, as Apple's cache has com.apple.PosterBoard; left out, it was no job at all,
++            # and PosterBoard never ran)
++            where = 'LaunchAngels' if name in angels else 'LaunchDaemons'
++            with open(os.path.join(jobs, name), 'rb') as f:
++                daemons[f'/System/Library/{where}/' + name] = plistlib.load(f)
++    cache['LaunchDaemons'] = daemons
++    os.makedirs(os.path.join(WORK, 'System/Library/xpc'), exist_ok=True)
++    with open(os.path.join(WORK, 'System/Library/xpc/launchd.plist'), 'wb') as f:
++        plistlib.dump(cache, f, fmt=plistlib.FMT_BINARY)
++    print(f'mkimage26: launchd job cache with {len(daemons)} jobs')
++
++
++def main():
++    global PRUNE, METAL, CACHE, NATIVE_ARM64E
++    minimal = '--min' in sys.argv
++    PRUNE = '--prune' in sys.argv
++    METAL = '--metal' in sys.argv
++    NATIVE_ARM64E = '--native-arm64e' in sys.argv
++    if NATIVE_ARM64E:
++        CACHE = I + '/cryptex/os/System/Library/Caches/com.apple.dyld'
++    out = [a for a in sys.argv[1:] if not a.startswith('--')]
++    if len(out) != 1:
++        sys.exit(__doc__)
++    if os.environ.get('WALLPAPER', 'stock') != 'stock':
++        wallpaper_identifier(os.environ['WALLPAPER'])               # (a wrong name stops the build here, not after it)
++    if not NATIVE_ARM64E and not os.access(PACSTRIP, os.X_OK):       # (and so does a missing pacstrip)
++        sys.exit(f'mkimage26: no pacstrip at {PACSTRIP} (darwin/userland/env.sh builds it; or PACSTRIP=FILE)')
++    if os.path.exists(WORK):
++        shutil.rmtree(WORK)
++    os.makedirs(WORK)
++    for d in ('dev', IMAGE_ROOT, 'private/var', 'private/preboot', 'private/etc', 'private/tmp', 'System/Library',
++              'sbin', 'usr/lib', CACHE_DIR):
++        os.makedirs(os.path.join(WORK, d), exist_ok=True)
++    if stage0_root() != IMAGE_ROOT:
++        print(f'mkimage26: this stage0 mounts the small image on /{stage0_root()}: a link to /{IMAGE_ROOT} there')
++        os.symlink(IMAGE_ROOT, os.path.join(WORK, stage0_root()))
++    chosen = list(dict(selection(minimal)).items())      # (one source for each path: the last)
++    if PRUNE:
++        chosen = [(rel, src) for rel, src in chosen if not pruned(rel)]
++    with ThreadPoolExecutor(os.cpu_count()) as pool:
++        stripped = sum(pool.map(place, chosen))
++    lprojs = english_lprojs()
++    # an identity of this image, new at every build: var_store keeps LaunchServices' database across boots only while the
++    # image on the flash is the one it was made under, as Darwin makes it again after an update and not otherwise
++    # (init/var_store.c, launchservices_settle; init/init.c for a data volume on the flash)
++    with open(os.path.join(WORK, 'System/Library/CoreServices/HakiosImageID'), 'w') as f:
++        f.write(str(uuid.uuid4()).upper() + '\n')
++    # launchd: ours first (stage0), Apple's as launchd.darwin
++    os.replace(os.path.join(WORK, 'sbin/launchd'), os.path.join(WORK, 'sbin/launchd.darwin'))
++    shutil.copy2(STAGE0, os.path.join(WORK, 'sbin/launchd'))
++    for rel, target in links(minimal):
++        dst = os.path.join(WORK, rel)
++        # (a link an earlier build left with the host's path in it is made again)
++        if os.path.islink(dst) and os.readlink(dst) != target and device_target(os.readlink(dst)) == target:
++            os.remove(dst)
++        if os.path.lexists(dst) or rel.startswith('System/Library/LaunchDaemons'):
++            continue
++        os.makedirs(os.path.dirname(dst), exist_ok=True)
++        os.symlink(target, dst)
++    # the audio server's output device (root26-darwin.sh): the HAL loads plug-ins from this directory only
++    hal = os.path.join(WORK, 'System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver')
++    if not os.path.lexists(hal):
++        os.makedirs(os.path.dirname(hal), exist_ok=True)
++        os.symlink('/hakios/lib/HakiosAudio.driver', hal)
++    # Arcturus Engine plug-in: /System/Library/Extensions/HakiosMetal.bundle -> /hakios/lib/HakiosMetal.bundle (-> ArcturusEngine.bundle)
++    plugin = os.path.join(WORK, 'System/Library/Extensions/HakiosMetal.bundle')
++    if not os.path.lexists(plugin):
++        os.makedirs(os.path.dirname(plugin), exist_ok=True)
++        os.symlink('/hakios/lib/HakiosMetal.bundle', plugin)
++    arcturus_plugin = os.path.join(WORK, 'System/Library/Extensions/ArcturusEngine.bundle')
++    if not os.path.lexists(arcturus_plugin):
++        os.makedirs(os.path.dirname(arcturus_plugin), exist_ok=True)
++        os.symlink('/hakios/lib/ArcturusEngine.bundle', arcturus_plugin)
++    # the jobs are ours (/hakios/LaunchDaemons, from mkjobs.py), as on 16.5: Apple's own lists go
++    for rel in ('System/Library/NanoLaunchDaemons', 'System/Library/LaunchAngels', 'System/Library/xpc/launchd.plist'):
++        path = os.path.join(WORK, rel)
++        if os.path.isdir(path) and not os.path.islink(path):
++            shutil.rmtree(path)
++        elif os.path.lexists(path):
++            os.remove(path)
++    # LAUNCHDAEMONS=DIR: the jobs go into the system volume itself. Darwin 26's launchd counts a job as a
++    # system service (one that may claim an event stream: notifyd's com.apple.notifyd.matching) only when
++    # its plist was loaded from there; through the link to /hakios (another volume) none of them is.
++    ld = os.path.join(WORK, 'System/Library/LaunchDaemons')
++    if os.path.isdir(ld) and not os.path.islink(ld):
++        shutil.rmtree(ld)
++    jobs = os.environ.get('LAUNCHDAEMONS')
++    if jobs:
++        shutil.copytree(jobs, ld)
++        angels = angels_placed()
++        if angels:
++            la = os.path.join(WORK, 'System/Library/LaunchAngels')
++            os.makedirs(la, exist_ok=True)
++            moved = 0
++            for name in sorted(angels):
++                if os.path.exists(os.path.join(ld, name)):
++                    os.replace(os.path.join(ld, name), os.path.join(la, name))
++                    moved += 1
++            print(f'mkimage26: {moved} launch angels in System/Library/LaunchAngels')
++        write_job_cache(jobs)
++    elif not os.path.lexists(ld):
++        os.symlink('/hakios/LaunchDaemons', ld)
++    if not minimal:
++        stock_wallpapers()
++        if os.environ.get('WALLPAPER', 'stock') != 'stock':
++            default_wallpaper()
++    if PRUNE:
++        trim_emoji()
++    if not minimal:
++        package_prefix()
++        modem_firmware()
++    for name in sorted(os.listdir(CACHE)):
++        if name.endswith(('.symbols', '.a2s')) or (not NATIVE_ARM64E and name.endswith('.atlas')):
++            continue
++        shutil.copy2(os.path.join(CACHE, name), os.path.join(WORK, CACHE_DIR, name))
++    if NATIVE_ARM64E and not minimal:
++        native_cryptexes()
++    # SAPD_DIR (tools/sapd/build-ios.sh output): the on-phone SAP/Mescal signer (components/apple-id/src/inject_mescal.m POSTs to it at
++    # 127.0.0.1:8099). sapd and its 37 MB SAP asset cache are too big for the RAM ramdisk (the loader's
++    # kernel+ramdisk download buffer is 62 MB), so they ride here on the darwin flash instead. The system part
++    # is mounted read only, which is all sapd needs: readCache only reads when the files are present. rc.jobs
++    # (darwin/userland/root26-darwin.sh, STOREFRONT=1) starts it, and it sets HOME=/usr/local/sapd-home itself.
++    sapd_dir = os.environ.get('SAPD_DIR')
++    if sapd_dir:
++        binary, cache = os.path.join(sapd_dir, 'sapd-ios'), os.path.join(sapd_dir, 'sap-cache')
++        if os.path.isfile(binary) and os.path.isdir(cache):
++            dst = os.path.join(WORK, 'usr/local/sapd')
++            os.makedirs(os.path.dirname(dst), exist_ok=True)
++            shutil.copy2(binary, dst)
++            os.chmod(dst, 0o755)
++            home = os.path.join(WORK, 'usr/local/sapd-home/Library/Caches/ipatool/sap')
++            os.makedirs(os.path.dirname(home), exist_ok=True)
++            shutil.copytree(cache, home)
++            print(f'mkimage26: sapd + SAP cache placed at /usr/local/sapd (from {sapd_dir})')
++        else:
++            print(f'mkimage26: SAPD_DIR={sapd_dir} has no sapd-ios/sap-cache; sapd left out', file=sys.stderr)
++    print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty English '
++          f'.lproj directories, cache from {CACHE}')
++    subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
++    limit = int(os.environ.get('RAM_ROOT_LIMIT', '0xffffffff'), 0)
++    if os.path.getsize(out[0]) > limit:
++        if 'RAM_ROOT_LIMIT' in os.environ:
++            raise SystemExit(f'System image exceeds the resident root limit of {limit} bytes')
++        if not METAL:
++            raise SystemExit('System image exceeds fastboot\'s 4 GiB - 1 download limit')
++        # (--metal: an image for the flash, which has no such limit)
++        print(f'mkimage26: {os.path.getsize(out[0]) / 1e9:.2f} GB: for the flash only (darwin/tools/darwin-write.py), '
++              'past what one fastboot download takes into RAM')
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/common/kernel/build.sh b/common/kernel/build.sh
+index 661a644..4dcfaf7 100755
+--- a/common/kernel/build.sh
++++ b/common/kernel/build.sh
+@@ -133,7 +133,7 @@ link xnu-clang host/bin/xnu-clang++
+ echo "$XNU_CLANG_DIR" > host/clang-dir
+ # the iig output of xnu-12377.121 (what Apple's closed iig would generate for the kernel), as the
+ # macOS 26.5 SDK ships it: only Kernel.framework is kept, outside the repository
+-MACOS26=MacOSX26.5.sdk
++MACOS26=MacOSX27.3.sdk
+ if [ ! -d $MACOS26/System/Library/Frameworks/Kernel.framework/Headers/DriverKit ]; then
+ 	log "downloading the macOS 26.5 SDK for its DriverKit headers"
+ 	U=https://github.com/socheatsok78/macos-sdks/releases/download/rolling/$MACOS26.tar.xz
+diff --git a/common/kernel/host/iig b/common/kernel/host/iig
+index 8a5e266..37dc828 100755
+--- a/common/kernel/host/iig
++++ b/common/kernel/host/iig
+@@ -12,7 +12,7 @@ while [ $# -gt 0 ]; do case "$1" in
+   --) break;; *) shift;; esac; done
+ name="$(basename "$def" .iig)"
+ src=
+-for sdk in MacOSX26.5.sdk MacOSX13.3.sdk; do
++for sdk in MacOSX27.3.sdk MacOSX26.5.sdk MacOSX13.3.sdk; do
+   f="$XNUDEPS/$sdk/System/Library/Frameworks/Kernel.framework/Headers/DriverKit/$name.h"
+   [ -f "$f" ] && { src=$f; break; }
+ done
+diff --git a/common/kernel/host/xnu-clang b/common/kernel/host/xnu-clang
+index 50c1d07..eda60d6 100755
+--- a/common/kernel/host/xnu-clang
++++ b/common/kernel/host/xnu-clang
+@@ -28,6 +28,8 @@ export IPHONEOS_DEPLOYMENT_TARGET=${XNU_SDK_VERSION:-16.5}
+ export XNU_CLANG_DIR    # (and for the linker clang runs: host/llvm/ld)
+ # (XNU_KERNEL_BUILD: set by kernel/build.sh for the kernel's own compiles, which then get XNU_CPU_FLAGS: kernel/env.sh)
+ cpu=()
+-[ -n "${XNU_KERNEL_BUILD:-}" ] && read -r -a cpu <<< "${XNU_CPU_FLAGS:-}"
++# the processor flags (-march, -fptrauth-*) are compile-time only: clang's linker driver rejects the
++# ptrauth options for the arm64-apple-darwin target it is given here
++for a in "$@"; do [ "$a" = -c ] && { [ -n "${XNU_KERNEL_BUILD:-}" ] && read -r -a cpu <<< "${XNU_CPU_FLAGS:-}"; break; }; done
+ exec "${XNU_CLANG_DIR:-/usr/bin}/$drv" -include "$HB/../../hostinc/xnu_clang_compat.h" -target arm64-apple-darwin --ld-path="$HB/ld64" \
+   "${quiet[@]}" "${extra[@]}" "${cpu[@]}" "${args[@]}"
+diff --git a/devices/ace6/build-24b156-resident.sh b/devices/ace6/build-24b156-resident.sh
+new file mode 100755
+index 0000000..aff75f7
+--- /dev/null
++++ b/devices/ace6/build-24b156-resident.sh
+@@ -0,0 +1,244 @@
++#!/usr/bin/env bash
++# Build an Ace 6 desktop System and the corresponding RAM boot volumes.
++set -euo pipefail
++
++repo=$(cd "$(dirname "$0")/../.." && pwd)
++port=$repo/common
++mkdir -p "${1:?usage: build-24b156-resident.sh OUTPUT_DIR}"
++out=$(realpath "$1")
++ios=${IOS:-/root/hakios26-24b156}
++sdk=${DARWIN_SDK:-/root/hakios26-sdk/iPhoneOS27.3.sdk}
++clang=${XNU_CLANG_DIR:-/opt/unixnu-linux/llvm/bin}/clang
++ld=${ROOT_LD:-/opt/unixnu-linux/CommandLineTools/usr/bin/ld}
++dylib_ld=${DARWIN_DYLIB_LD:-/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld}
++if [[ ${ACE6_LARGE_KERNEL_VA:-0} != 0 ]]; then
++    echo 'Ace 6 desktop boot requires the 38-bit kernel with L1 bootstrap tables' >&2
++    exit 1
++fi
++xnu=${XNU_SRC:-/root/hakios26-ace6-xnu}
++kernel=${RAMBOOT_KERNEL:-$xnu/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837}
++buttons=${ACE6_BUTTONS:-1}
++audio_route=${ACE6_AUDIO_ROUTE:-1}
++for setting in "$buttons" "$audio_route"; do
++    if [[ $setting != 0 && $setting != 1 ]]; then
++        echo 'ACE6_BUTTONS and ACE6_AUDIO_ROUTE must be 0 or 1' >&2
++        exit 1
++    fi
++done
++memory_args=
++case ${ACE6_RAM_PROFILE:-standard} in
++    standard) ;;
++    expanded)
++        # The resident root occupies static VA. Reserve 3 GiB of compressor
++        # buffers (196608 logical 16 KiB pages) and allow 4:1 compression.
++        memory_args=' vm_compression_limit=196608 kern.compressor_pool_multiplier=4'
++        ;;
++    *) echo 'ACE6_RAM_PROFILE must be standard or expanded' >&2; exit 1 ;;
++esac
++ca_args=
++if [[ -n ${CA_EXTRA_ENV:-} ]]; then
++    read -r -a ca_settings <<< "$CA_EXTRA_ENV"
++    for setting in "${ca_settings[@]}"; do
++        if [[ ! $setting =~ ^CA_[A-Z0-9_]+=[^[:space:]]+$ ]]; then
++            echo "Invalid CoreAnimation setting: $setting" >&2
++            exit 1
++        fi
++        ca_args+=" caenv=$setting"
++    done
++fi
++test -s "$kernel"
++export APFS_WORKERS=${APFS_WORKERS:-4}
++export RAM_ROOT_LIMIT=0x138000000
++storage=${ACE6_STORAGE:-ram}
++case "$storage" in
++    ram) image_options=(--prune) ;;
++    ufs-ro)
++        # Pack the original resource trees and keep common's native boot layout.
++        export ACE6_DIRECT_METAL=1
++        export ACE6_FULL_UFS=1
++        image_options=(--metal)
++        ;;
++    *) echo 'ACE6_STORAGE must be ram or ufs-ro' >&2; exit 1 ;;
++esac
++for artifact in system-24b156.apfs boot-24b156.apfs auxiliary.apfs identity.bin ace6-24b156.xnup SHA256SUMS; do
++    if [[ -e $out/$artifact ]]; then
++        echo "Output already exists: $out/$artifact" >&2
++        exit 1
++    fi
++done
++test -d "$ios/cryptex/exclave/System"
++tmp=$(mktemp -d "$(dirname "$ios")/ace6-userland.XXXXXX")
++trap 'rm -rf -- "$tmp"' EXIT
++export APFS_SPOOL_DIR=${APFS_SPOOL_DIR:-$tmp}
++small=$tmp/auxiliary
++mkdir -p "$small"/{bin,etc,lib,sbin,share,var}
++
++flags=(-target arm64e-apple-ios27.2 -isysroot "$sdk" -Os -ffreestanding -fno-builtin -fno-stack-protector
++       -I"$port/lib/libmini")
++"$clang" "${flags[@]}" -c "$port/lib/libmini/mini.c" -o "$tmp/mini.o"
++"$clang" "${flags[@]}" -c "$port/lib/libmini/start.S" -o "$tmp/start.o"
++for name in init stage0 child; do
++    "$clang" "${flags[@]}" -c "$port/init/$name.c" -o "$tmp/$name.o"
++    "$ld" -static -arch arm64e -platform_version ios 27.2 27.3 -e _start \
++        -adhoc_codesign -no_fixup_chains -pagezero_size 0x100000000 -o "$tmp/$name" \
++        "$tmp/$name.o" "$tmp/mini.o" "$tmp/start.o"
++done
++cp "$tmp/init" "$small/sbin/"
++cp "$tmp/child" "$small/bin/"
++cp "$port/userland/userland/rc.launchd" "$small/etc/rc"
++cp "$ios/var.skel" "$small/etc/var.skel"
++
++dylib_flags=(-target arm64e-apple-ios27.2 -isysroot "$sdk" -Os -fblocks -dynamiclib
++             -fuse-ld="$dylib_ld" -Wl,-adhoc_codesign -framework CoreFoundation -lobjc)
++"$clang" "${dylib_flags[@]}" -install_name /hakios/lib/libhakios-backlight.dylib \
++    "$port/components/brightness/inject_backlight.c" -o "$small/lib/libhakios-backlight.dylib"
++"$clang" "${dylib_flags[@]}" -install_name /hakios/lib/libhakios-poster.dylib \
++    "$port/components/wallpaper/inject_poster.c" -o "$small/lib/libhakios-poster.dylib"
++"$clang" "${dylib_flags[@]}" -framework IOKit -framework IOSurface \
++    -install_name /hakios/lib/libhakios26.dylib \
++    -Wl,-U,_IOMobileFramebufferSwapBegin -Wl,-U,_IOMobileFramebufferSwapEnd \
++    -Wl,-U,_IOMobileFramebufferSwapSetLayer -Wl,-U,_IOMobileFramebufferSwapSetEventWait \
++    -Wl,-U,_IOMobileFramebufferSwapSetEventSignal \
++    "$port/userland/userland/src/inject26.c" -o "$small/lib/libhakios26.dylib"
++"$clang" "${dylib_flags[@]}" -Wno-four-char-constants -DACE6_AVC \
++    -iquote "$repo/xnu26/files/bsd/sys" -framework Foundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework IOSurface \
++    -install_name /hakios/lib/libhakios-vt.dylib \
++    "$port/userland/userland/src/videotoolbox_iris.c" \
++    "$port/userland/userland/src/videotoolbox_avc.mm" -o "$small/lib/libhakios-vt.dylib"
++printf '%s\n' '/hakios/lib/libhakios-backlight.dylib SpringBoard' \
++    '/hakios/lib/libhakios-poster.dylib PosterBoard' \
++    '/hakios/lib/libhakios26.dylib backboardd SpringBoard' \
++    '/hakios/lib/libhakios-vt.dylib mediaserverd videocodecd com.apple.WebKit.GPU' > "$small/etc/inject.conf"
++
++allowed_jobs=${ALLOW:-}
++if [[ $audio_route == 1 ]]; then
++    # Match common's Darwin HAL bundle and its audiomxd/Bluetooth dependencies.
++    hal=$small/lib/HakiosAudio.driver
++    mkdir -p "$hal"
++    "$clang" -target arm64e-apple-ios27.2 -isysroot "$sdk" -Os \
++        -fuse-ld="$dylib_ld" -bundle -Wl,-adhoc_codesign -framework CoreFoundation \
++        -DHAKIOS_IOS27 -DHAKIOS_ACE6_ACTUATOR "$port/components/audio/audio_plugin.c" -o "$hal/HakiosAudio"
++    cp "$port/components/audio/audio_plugin.plist" "$hal/Info.plist"
++    allowed_jobs="audio bluetooth $allowed_jobs"
++fi
++
++tap_args=
++if [[ -n ${TAP_SCRIPT:-} ]]; then
++    cp -- "$TAP_SCRIPT" "$small/taps.txt"
++    tap_args=' taps=1'
++fi
++
++python3 - "$small" "$ios" <<'PY'
++from datetime import datetime
++from pathlib import Path
++import plistlib
++import sys
++
++small, ios = map(Path, sys.argv[1:])
++version = ios / 'rootfs/System/Library/CoreServices/SystemVersion.plist'
++build = plistlib.loads(version.read_bytes())['ProductBuildVersion']
++if build != '24B156':
++    raise SystemExit(f'Expected 24B156, got {build}')
++(small / 'etc/motd').write_text(f'Darwin {build} on Ace 6\n')
++(small / 'share/pattern.bin').write_bytes(bytes((i * 31 + (i >> 8)) & 0xff for i in range(300_000)))
++seed = {
++    'keybags/persona.kb': {'UsePersonaManifestVersion': 1, 'UsePersonaGenerationID': 1,
++                           'UserPersonaDictionary': {}},
++    'mobile/Library/Preferences/com.apple.migration.plist': {
++        'LastSystemVersion': build, 'DMLastMigrationResults': {'success': True, 'buildVersion': build},
++    },
++    'mobile/Library/Preferences/com.apple.purplebuddy.plist': {
++        'SetupDone': True, 'SetupFinishedAllSteps': True, 'SetupVersion': 99, 'ForceNoBuddy': True,
++        'SetupState': 'SetupUsingAssistant', 'SetupLastExit': datetime(2026, 10, 1),
++    },
++}
++skel = small / 'etc/var.skel'
++dirs = {line.split('\t')[4] for line in skel.read_text().splitlines() if line.startswith('d\t')}
++with skel.open('a') as manifest:
++    for rel, value in seed.items():
++        path = small / 'var' / rel
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_bytes(plistlib.dumps(value, fmt=plistlib.FMT_BINARY))
++        owner = 501 if rel.startswith('mobile/') else 0
++        dst = Path('/private/var') / rel
++        for directory in reversed(dst.parents):
++            if directory.is_relative_to('/private/var') and directory != Path('/private/var') and str(directory) not in dirs:
++                mode = '700' if rel.startswith('keybags/') else '755'
++                manifest.write(f'd\t{mode}\t{owner}\t{owner}\t{directory}\n')
++                dirs.add(str(directory))
++        manifest.write(f'f\t600\t{owner}\t{owner}\t{dst}\t/var/{rel}\n')
++PY
++
++python3 "$repo/devices/ace6/seed-keyboard-ios26.py" "$small"
++jobs=$tmp/jobs
++mkdir "$jobs"
++ALLOW="$allowed_jobs" OSLOG="${OSLOG:-}" \
++    python3 "$port/userland/userland/mkjobs.py" --rest "$ios/rootfs" "$jobs" \
++    com.apple.notifyd com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.system com.apple.logd \
++    com.apple.syslogd com.apple.distnoted.xpc.daemon com.apple.diagnosticd com.apple.fseventsd \
++    com.apple.containermanagerd com.apple.containermanagerd.system com.apple.runningboardd \
++    com.apple.backboardd com.apple.mobile.usermanagerd com.apple.mobilegestalt.xpc com.apple.lsd \
++    com.apple.powerd com.apple.analyticsd com.apple.logd_helper com.apple.iconservices.iconservicesagent \
++    com.apple.pluginkit.pkd com.apple.SpringBoard
++
++if [[ $audio_route == 1 ]]; then
++    test -s "$jobs/com.apple.audiomxd.plist"
++    test -s "$jobs/com.apple.bluetoothd.plist"
++fi
++
++# The RAM profile has no CoreBrightness EDR server. Avoid leaving clients blocked on its port.
++python3 - "$jobs/com.apple.backboardd.plist" <<'PY'
++from pathlib import Path
++import plistlib
++import sys
++
++path = Path(sys.argv[1])
++job = plistlib.loads(path.read_bytes())
++job.get('MachServices', {}).pop('com.apple.libEDR.Notification', None)
++path.write_bytes(plistlib.dumps(job, fmt=plistlib.FMT_BINARY))
++PY
++# The software compositor shares the CPU with these jobs, as on the community RAM port.
++rm -f -- "$jobs/com.apple.ScreenTimeAgent.plist" "$jobs/com.apple.PerfPowerServices.plist"
++# Match K90 and PLQ110: Apple's UWB power table is unavailable on this board.
++rm -f -- "$jobs/com.apple.nearbyd.plist"
++
++root=$out/system-24b156.apfs
++if [[ $storage == ufs-ro ]]; then
++    unset RAM_ROOT_LIMIT
++fi
++IOS=$ios WORK=$tmp/system-tree STAGE0=$tmp/stage0 LAUNCHDAEMONS=$jobs WALLPAPER=${WALLPAPER:-yellow} \
++    python3 -u "$repo/devices/ace6/mkresident-ios27.py" --native-arm64e "${image_options[@]}" "$root"
++if [[ $storage == ufs-ro ]]; then
++    export RAM_ROOT_LIMIT=0x138000000
++    if (( $(stat -c %s "$root") > 16 * 1024 * 1024 * 1024 )); then
++        echo 'System exceeds the 16 GiB Ace 6 darwin partition' >&2
++        exit 1
++    fi
++    root=$out/boot-24b156.apfs
++    mkdir -p "$tmp/boot"/{sbin,hakios,dev,flash}
++    cp "$tmp/stage0" "$tmp/boot/sbin/launchd"
++    python3 "$port/tools/apfs/mkapfs.py" -o "$root" "Boot=$tmp/boot"
++fi
++python3 - "$root" "$RAM_ROOT_LIMIT" <<'PY'
++from pathlib import Path
++import os
++import sys
++
++image = Path(sys.argv[1])
++padded = (image.stat().st_size + 16383) & ~16383
++if padded > int(sys.argv[2], 0):
++    raise SystemExit('Aligned APFS root does not fit the Ace 6 resident window')
++os.truncate(image, padded)
++PY
++python3 "$port/tools/apfs/mkapfs.py" -z -o "$out/auxiliary.apfs" "Hakios=$small"
++python3 "$port/arch/arm64/boot/mkidentity.py" --blob "$out/identity.bin" "$ios/DeviceTree.bin"
++if [[ $storage == ufs-ro ]]; then
++    (cd "$out" && sha256sum system-24b156.apfs boot-24b156.apfs auxiliary.apfs identity.bin > SHA256SUMS)
++    echo 'Host images only. Use direct-metal/package.py --ufs-root with this base.'
++    exit 0
++fi
++python3 "$port/arch/arm64/boot/mkpayload.py" -o "$out/ace6-24b156.xnup" \
++    --rdres "$(printf '%x' "$(stat -c %s "$root")")" \
++    --cmdline "rd=md0 cpus=8 ufs=0 buttons=$buttons touchscreen=1 gpu=0 launchd_unsecure_cache=1 loader_return_after=${RETURN_AFTER:-120}${tap_args} caenv=CA_DISABLE_BACKDROP_CACHE=1${memory_args}${ca_args}" \
++    "kernel=$kernel" "ramdisk=$out/auxiliary.apfs" "identity=$out/identity.bin"
++(cd "$out" && sha256sum system-24b156.apfs auxiliary.apfs identity.bin ace6-24b156.xnup > SHA256SUMS)
+diff --git a/devices/ace6/gpu/build-native-client-ios26.py b/devices/ace6/gpu/build-native-client-ios26.py
+index 4638a7c..f9ff478 100644
+--- a/devices/ace6/gpu/build-native-client-ios26.py
++++ b/devices/ace6/gpu/build-native-client-ios26.py
+@@ -52,7 +52,7 @@ def recipe(database, suffix):
+         elif arg not in (row["file"], "-MMD", "-MD", "-MP"):
+             command.append(arg)
+     targets = [arg for arg in command if arg.startswith("--target=")]
+-    if not targets or not targets[-1].startswith("--target=arm64e-apple-ios26."):
++    if not targets or not targets[-1].startswith("--target=arm64e-apple-ios27."):
+         raise ValueError(f"Expected an arm64e iOS 26 compiler recipe for {suffix}")
+     return command, row["directory"]
+ 
+@@ -77,7 +77,7 @@ def link(obj, out, objects, host_tools, replaced):
+         raise ValueError("Unexpected 23G90 XNU link recipe")
+     archives = shlex.split((obj / f"{KERNEL}.link" / f"{KERNEL}.linkarchives").read_text())
+     output = out / f"{KERNEL}.unstripped"
+-    env = dict(os.environ, XNU_SDK_VERSION="26.5")
++    env = dict(os.environ, XNU_SDK_VERSION="27.3")
+     with (out / "link.log").open("w") as log:
+         subprocess.run([
+             str(host_tools / command[0]), *command[1:], "-filelist", str(filelist),
+diff --git a/devices/ace6/gpu/direct-metal/build-kernel.py b/devices/ace6/gpu/direct-metal/build-kernel.py
+index 1cc64ee..803d800 100644
+--- a/devices/ace6/gpu/direct-metal/build-kernel.py
++++ b/devices/ace6/gpu/direct-metal/build-kernel.py
+@@ -18,6 +18,87 @@ COMMON = KERNEL / "common"
+ XNU = runpy.run_path(str(HERE.parent / "build-native-client-ios26.py"))
+ KERNEL_NAME = XNU["KERNEL"]
+ 
++# iOS 27 (24B156) reads Objective-C class pointers and lays out the shared cache
++# for a 43-bit EL0 address space. Keep XNU's 38-bit user mapping limits and its
++# L1 software walker, and put a one-entry hardware L0 above the L1 root: the L0
++# and L1 tables share the 16K VM page as two separate 4K tables, TCR_EL1.T0SZ is
++# 21 from the first CPU on, TTBR0 gets a static L0 whose entry 0 is the existing
++# L1 root, and the return path restores T0SZ 26 for the loader's L1 identity map.
++USER_VA_43_PATCHES = (
++    ("osfmk/arm/pmap/pmap.c", "pmap.o", (
++        ("pmap_tt1_allocate(p, pmap_root_alloc_size(p), 0)",
++         "pmap_tt1_allocate(p, PAGE_SIZE, 0)"),
++        ("pmap_tt1_deallocate(pmap, pmap->tte, pmap_root_alloc_size(pmap), 0)",
++         "pmap_tt1_deallocate(pmap, pmap->tte, PAGE_SIZE, 0)"),
++        ("p->ttep = ml_static_vtop((vm_offset_t)p->tte);",
++         """/* iOS 27 (24B156) uses a 43-bit EL0 address space. Keep XNU's 38-bit
++\t * mapping limits and L1 software walker. Supply a hardware L0 with one
++\t * valid descriptor, using two separate 4K tables in one 16K VM page. */
++\tstatic_assert(ARM_PGSHIFT == 12 && T0SZ_BOOT == 26 && T1SZ_BOOT == 26);
++\tif (PAGE_SIZE < 2 * ARM_PGBYTES || tte_index_max != 256) {
++\t\tpanic("Ace6 unexpected root geometry");
++\t}
++\tbzero(p->tte, PAGE_SIZE);
++\tpmap_paddr_t l1pa = ml_static_vtop((vm_offset_t)p->tte);
++\ttt_entry_t *l0 = p->tte + ARM_PGBYTES / sizeof(tt_entry_t);
++\tl0[0] = l1pa | ARM_TTE_BOOT_TABLE;
++\tp->ttep = l1pa + ARM_PGBYTES;"""),
++    )),
++    ("osfmk/arm64/start.s", "start.o", (
++        ("MOV64\tx1, TCR_EL1_BOOT",
++         """MOV64\tx1, TCR_EL1_BOOT
++\t// iOS 27 (24B156): 43-bit EL0 ABI on every CPU, from initialization on.
++\tmov\tx0, #21
++\tbfi\tx1, x0, #0, #6"""),
++        ("and\t\tx0, x25, #(TTBR_BADDR_MASK)",
++         """// The original identity mappings stay one level down: TTBR0 gets a
++\t// static L0 whose entry 0 points at the V=P L1 table.
++\tadrp\tx0, Lace6_user_l0@page
++\tadd\tx0, x0, Lace6_user_l0@pageoff
++\torr\tx1, x25, #ARM_TTE_BOOT_TABLE
++\tstr\tx1, [x0]
++\tdsb\tsy"""),
++        ("//#include\t\"globals_asm.h\"",
++         """// 43-bit VA, 4K granule: 16 L0 entries, aligned for TTBR0.
++\t.data
++\t.p2align 12
++Lace6_user_l0:
++\t.space 4096
++\t.text"""),
++    )),
++)
++
++
++def compile_user_va_43(args, database):
++    """Compile the 43-bit user address-space variants of pmap.c and start.s."""
++    xnu = args.obj.parents[2]
++    patched_dir = args.out / "user-va-43"
++    patched_dir.mkdir(parents=True, exist_ok=True)
++    objects = []
++    for source, name, changes in USER_VA_43_PATCHES:
++        path = xnu / source
++        text = path.read_text()
++        for old, new in changes:
++            if text.count(old) != 1:
++                raise ValueError(f"{source}: expected one occurrence of {old!r}")
++            text = text.replace(old, new)
++        patched = patched_dir / path.name
++        patched.write_text(text)
++        command, cwd = XNU["recipe"](database, "/" + source)
++        target = args.out / name
++        log = args.out / f"{path.name}.log"
++        with log.open("w") as stream:
++            result = subprocess.run(
++                [*command, "-iquote", str(path.parent), "-c", str(patched), "-o", str(target)],
++                cwd=cwd, stdout=stream, stderr=subprocess.STDOUT,
++            )
++        if result.returncode:
++            error = next((line for line in log.read_text().splitlines() if "error:" in line), "failed")
++            print(f"{source}: {error}")
++            return None
++        objects.append(target)
++    return objects
++
+ 
+ def compile_unit(unit, args, config, database):
+     path = (KERNEL if unit.startswith("common/") else SOURCE) / unit
+@@ -71,6 +152,7 @@ def compile_unit(unit, args, config, database):
+     for option, name in (
+         (args.full_performance, "ACE6_FULL_PERFORMANCE"),
+         (args.wifi_source, "ACE6_WIFI"),
++        (args.user_va_43, "ACE6_USER_VA_43"),
+         (args.trace_malloc, "ACE6_TRACE_MALLOC"),
+         (args.trace_user_pac, "ACE6_TRACE_USER_PAC"),
+         (args.trace_screenshot_ipc, "ACE6_TRACE_SCREENSHOT_IPC"),
+@@ -99,6 +181,8 @@ def main():
+     deps = Path(os.environ.get("XNUDEPS", "/root/hakios26-xnudeps"))
+     parser.add_argument("--obj", type=Path, default=xnu / "BUILD/obj/DEVELOPMENT_ARM64_BCM2837")
+     parser.add_argument("--full-performance", action="store_true")
++    parser.add_argument("--user-va-43", action="store_true",
++                        help="iOS 27 (24B156) EL0 ABI: 43-bit user VA (L0 root table, TCR_EL1.T0SZ=21)")
+     parser.add_argument("--trace-user-pac", action="store_true")
+     parser.add_argument("--trace-malloc", action="store_true")
+     parser.add_argument("--trace-screenshot-ipc", action="store_true")
+@@ -142,6 +226,12 @@ def main():
+     print("compiled", sum(obj is not None for obj in objects), "of", len(units))
+     if any(obj is None for obj in objects):
+         return 1
++    if args.user_va_43:
++        variants = compile_user_va_43(args, database)
++        if variants is None:
++            return 1
++        objects.extend(variants)
++        replaced.update(("pmap.o", "start.o"))
+     if ath12k:
+         objects.append(ath12k)
+     print(XNU["link"](args.obj, args.out, objects, deps / "host/bin", replaced))
+diff --git a/devices/ace6/gpu/direct-metal/package27.py b/devices/ace6/gpu/direct-metal/package27.py
+new file mode 100644
+index 0000000..7a76bbe
+--- /dev/null
++++ b/devices/ace6/gpu/direct-metal/package27.py
+@@ -0,0 +1,1220 @@
++#!/usr/bin/env python3
++"""Assemble a Direct Metal XNUP, without a second copy of the resident System image."""
++import argparse
++import gzip
++import hashlib
++import json
++import os
++from pathlib import Path
++import plistlib
++import re
++import runpy
++import shutil
++import struct
++import subprocess
++import sys
++import tarfile
++import tempfile
++import zlib
++
++HERE = Path(__file__).resolve().parent
++BOARD = HERE.parents[1]
++KERNEL = BOARD.parents[1]
++PROJECT = KERNEL.parent
++USERLAND = PROJECT / 'hackios-xnu-userland/userland/src'
++RUNTIME = USERLAND / 'ace6'
++P = runpy.run_path(str(HERE.parent / 'package-turnip-ios26.py'))
++RESIDENT = P['WORK'] / 'ace6-24b156-resident'
++FW = Path(os.environ.get('ACE6_DEVICE_INFO', PROJECT / 'device-info')) / 'gpu-android-v1/firmware'
++VT_SOURCE = KERNEL / 'common/userland/userland/src'
++VT_HEADER = KERNEL / 'xnu26/files/bsd/sys'
++VT_LIBRARY = 'lib/libhakios-vt.dylib'
++TORCH_LIBRARY = 'lib/libhakios-torch.dylib'
++AMBIENT_LIBRARY = 'lib/libace6-ambient-brightness.dylib'
++SSC_REGISTRY = 'fw/ace6-ssc.bin'
++ENVIRONMENT_MARKER = 'etc/ace6-environment'
++VPU_FIRMWARE = 'fw/vpu35_4v.mbn'
++METAL = 'lib/AnnibaleMetal.bundle/AnnibaleMetal'
++LIBS = ('lib/libannibaleair.dylib', 'lib/libannibalemetal.dylib',
++        'lib/libannibale-sbmetal-experiment.dylib', METAL)
++FUNCTION_REFLECTION = {b'rwa_function_get_reflection', b'rwa_function_reflection_destroy'}
++REGISTER = '/hakios/' + LIBS[2] + ' SpringBoard backboardd iconservicesagent MercuryPosterExtension\n'
++GPU_ARGS = ('ace6_usb=1 adreno8=23 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 '
++            'adreno8_keep=1 adreno8_return=0 adreno8_speed=14 adreno8_secure_preflight=4 '
++            'adreno8_inflight=4 gpu_coherent=1 metal=1 metal_native=1 '
++            'fb_dcs=4 fb_flip=2 fb_rows=0 fb_beat=0 fb_threads=2 fb_hz=120 fb_ca_hz=120 '
++            'fbwidth=1272 fbheight=2800 fbpitch=455 dl_max=1 sample=0 ace6_direct_capture=1')
++
++
++def require(ok, message):
++    if not ok:
++        raise ValueError(message)
++
++
++def battery_usage_boot_args(cmdline, kernel):
++    require(b'ace6-smc: registered read-only empty key catalogue' in kernel,
++            '--battery-usage requires a kernel with finite SMC enumeration')
++    require(b'exec_deny\0' in kernel,
++            '--battery-usage requires a kernel with the exec_deny tunable')
++    args = cmdline.split()
++    require(not any(arg.partition('=')[0] == 'exec_deny' for arg in args),
++            '--battery-usage conflicts with an explicit exec_deny argument')
++    # These consumers use XNU's numeric boot-arg parser, where a bare name is 1.
++    # Keep their values while making space for the stock PowerLog launch policy.
++    one = {'cpufreq=1', 'ace6_nvram=1', 'ace6_ufs_mutex=1', 'speaker=1', 'ace6_panel_sleep=1'}
++    args = [arg[:-2] if arg in one else arg for arg in args]
++    # The common kernel otherwise refuses the Lite executable before it can listen.
++    return ' '.join([*args, 'exec_deny='])
++
++
++def sha(path):
++    with path.open('rb') as fp:
++        return hashlib.file_digest(fp, 'sha256').hexdigest()
++
++
++def build_video_toolbox(destination):
++    """Build the Ace 6 VT bridge from the checked-out source tree."""
++    clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
++    sdk = Path(os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS27.3.sdk'))
++    dylib_ld = Path(os.environ.get(
++        'DARWIN_DYLIB_LD',
++        '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld'))
++    sources = [VT_SOURCE / 'videotoolbox_iris.c', VT_SOURCE / 'videotoolbox_avc.mm']
++    require(all(source.is_file() for source in sources), 'missing Ace 6 VideoToolbox sources')
++    destination.parent.mkdir(parents=True, exist_ok=True)
++    command = [str(clang), '-target', 'arm64e-apple-ios27.2', '-isysroot', str(sdk),
++               '-Os', '-fblocks', '-Wno-four-char-constants', '-DACE6_AVC',
++               '-dynamiclib', f'-fuse-ld={dylib_ld}', '-Wl,-adhoc_codesign',
++               '-iquote', str(VT_HEADER), '-framework', 'Foundation',
++               '-framework', 'CoreFoundation', '-framework', 'CoreMedia',
++               '-framework', 'CoreVideo', '-framework', 'VideoToolbox',
++               '-framework', 'IOSurface', '-install_name',
++               '/hakios/' + VT_LIBRARY, *map(str, sources),
++               '-o', str(destination)]
++    subprocess.run(command, check=True)
++    require(destination.is_file() and destination.stat().st_size > 0,
++            'VideoToolbox bridge was not produced')
++
++
++def stage_torch_bridge(tree, enabled):
++    destination = tree / TORCH_LIBRARY
++    conf = tree / 'etc/inject.conf'
++    name = '/hakios/' + TORCH_LIBRARY
++    registrations = [line for line in conf.read_text().splitlines(keepends=True)
++                     if line.split(maxsplit=1)[:1] != [name]]
++    if enabled:
++        clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
++        sdk = Path(os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS27.3.sdk'))
++        dylib_ld = os.environ.get('DARWIN_DYLIB_LD', '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld')
++        destination.parent.mkdir(parents=True, exist_ok=True)
++        subprocess.run([str(clang), '-target', 'arm64e-apple-ios27.2', '-isysroot', str(sdk), '-Os',
++                        '-Wall', '-Wextra', '-Werror', '-fobjc-arc', '-dynamiclib', f'--ld-path={dylib_ld}',
++                        '-Wl,-adhoc_codesign', '-framework', 'Foundation', '-install_name', name,
++                        str(VT_SOURCE / 'ace6_torch_bridge.m'), '-o', str(destination)], check=True)
++        registrations.insert(0, f'{name} cameracaptured mediaserverd' + chr(10))
++    else:
++        destination.unlink(missing_ok=True)
++    conf.write_text(''.join(registrations))
++    require(conf.stat().st_size < 4096, 'inject.conf exceeds the XNU configuration buffer')
++    return sha(destination) if enabled else None
++
++
++def check_root(image, original, full=False):
++    resident = runpy.run_path(str(BOARD / 'mkresident-ios27.py'))
++    container = P['Container'](image)
++    try:
++        volume = P['pick_volume'](container, 'System')
++        def read(path):
++            found = volume.lookup('/' + path)
++            require(found, f'missing {path}')
++            return volume.inode(found[0]).contents()
++        version = plistlib.loads(read('System/Library/CoreServices/SystemVersion.plist'))
++        require(version['ProductBuildVersion'] == '24B156', 'wrong OS build')
++        require(read('System/Library/Extensions/AnnibaleMetal.bundle') == b'/hakios/lib/AnnibaleMetal.bundle',
++                'rebuild the expanded System image with ACE6_DIRECT_METAL=1')
++        files = {}
++        for name in resident['model_files'](original):
++            content = read(name)
++            require(content == (original / name).read_bytes(), name)
++            files[name] = P['digest'](content)
++        require(len(files) == 18, 'incomplete 24B156 Spotlight model set')
++        shaders = {}
++        required = resident['DIRECT_LIBS'] if full else resident['PORTRAIT_LIBS']
++        for name in (*resident['common'].METAL_FILES, *required,
++                     'System/Library/Frameworks/QuartzCore.framework/default.metallib'):
++            content = read(name)
++            # 24B156 also ships Mach-O and universal containers under this extension.
++            require(content and content == (original / name).read_bytes(), name)
++            shaders[name] = P['digest'](content)
++        return files, shaders
++    finally:
++        container.close()
++
++
++def check_boot(root, system):
++    # Common flash_root() needs stage0, devfs and both mount points.
++    boot, full = P['Container'](root), P['Container'](system)
++    try:
++        small = P['pick_volume'](boot, 'Boot')
++        large = P['pick_volume'](full, 'System')
++        for name in ('/dev', '/flash', '/hakios', '/sbin/launchd'):
++            require(small.lookup(name), f'missing Boot path {name}')
++        cache = '/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e'
++        require(large.lookup('/sbin/launchd.darwin') and large.lookup(cache),
++                'need a combined native System volume with its dyld cache')
++        require(not large.lookup('/private/ramboot'), 'reserved RAM boot mount point already exists')
++        def stage0(volume):
++            return volume.inode(volume.lookup('/sbin/launchd')[0]).contents()
++        require(stage0(small) == stage0(large) and b'/hakios/sbin/init' in stage0(small), 'different stage0')
++    finally:
++        boot.close()
++        full.close()
++
++
++def stage_speaker_firmware(source, destination):
++    layout = (BOARD / 'power/AdspFirmwareLayout.h').read_text()
++    expected = re.search(r'ACE6_ADSP_FW_SHA256_BYTES \{([^}]+)\}', layout).group(1)
++    expected = bytes(int(value, 0) for value in expected.split(',')).hex()
++    if tarfile.is_tarfile(source):
++        with tarfile.open(source) as archive:
++            members = sorted(archive.getmembers(), key=lambda member: member.name)
++            require(len(members) == len({member.name for member in members}) == 58,
++                    'incomplete PLQ110 ADSP firmware archive')
++            require(all(member.isfile() and 0 < member.size < 64 << 20 and
++                        re.fullmatch(r'adsp(?:_dtb)?\.(?:mdt|b[0-9]{2})', member.name) for member in members)
++                    and sum(member.size for member in members) < 64 << 20,
++                    'unexpected PLQ110 ADSP firmware member')
++            table_bytes = 64 * len(members)
++            data_start = (64 + table_bytes + 4095) & ~4095
++            blob = bytearray(data_start)
++            for index, member in enumerate(members):
++                data = archive.extractfile(member).read()
++                offset = (len(blob) + 15) & ~15
++                blob.extend(bytes(offset - len(blob)))
++                blob.extend(data)
++                struct.pack_into('<16sQQ32s', blob, 64 + index * 64, member.name.encode(),
++                                 offset, len(data), hashlib.sha256(data).digest())
++            blob.extend(bytes((-len(blob)) % 16384))
++            struct.pack_into('<8sIIIIQ32s', blob, 0, b'ACE6ADSP', 1, len(members), table_bytes,
++                             data_start, len(blob), hashlib.sha256(memoryview(blob)[64:]).digest())
++        destination.write_bytes(blob)
++    else:
++        shutil.copyfile(source, destination)
++    require(sha(destination) == expected, 'expected the PLQ110 ADSP firmware container')
++    return expected
++
++
++def rebuild_boot(root, system, original, tmp, output, dictionaries=False, speaker_firmware=None):
++    # system-02 predates the UFS dictionary set. Carry it on the read-only
++    # Boot volume until the next System deployment, outside the XNUP buffer.
++    if dictionaries:
++        resident = runpy.run_path(str(BOARD / 'mkresident-ios27.py'))
++        container = P['Container'](system)
++        try:
++            volume = P['pick_volume'](container, 'System')
++            require(not volume.lookup('/System/Library/LinguisticData'), 'System already has dictionaries')
++        finally:
++            container.close()
++    tree = tmp / 'boot'
++    for name in ('sbin', 'dev', 'flash', 'hakios'):
++        (tree / name).mkdir(parents=True)
++    boot = P['Container'](root)
++    try:
++        volume = P['pick_volume'](boot, 'Boot')
++        stage = tree / 'sbin/launchd'
++        stage.write_bytes(volume.inode(volume.lookup('/sbin/launchd')[0]).contents())
++        stage.chmod(0o755)
++    finally:
++        boot.close()
++    if dictionaries:
++        resident['stage_dictionaries'](original, tree / 'LinguisticData')
++    if speaker_firmware:
++        (tree / 'fw').mkdir()
++        shutil.copyfile(speaker_firmware, tree / 'fw/ace6-adsp.bin')
++    subprocess.run([sys.executable, P['APFS_TOOLS'] / 'mkapfs.py', '-z', '--plain', 'fw', '-o', output,
++                    f'Boot={tree}'], env={**os.environ, 'APFS_WORKERS': '4'}, check=True)
++    size = (output.stat().st_size + 16383) & ~16383
++    require(size <= 0x138000000, 'Boot APFS exceeds the RAM window')
++    os.truncate(output, size)
++    check_boot(output, system)
++    if speaker_firmware:
++        container = P['Container'](output)
++        try:
++            volume = P['pick_volume'](container, 'Boot')
++            inode = volume.inode(volume.lookup('/fw/ace6-adsp.bin')[0])
++            require(not inode.decmpfs and P['digest'](inode.contents()) == sha(speaker_firmware),
++                    'ADSP firmware APFS readback mismatch')
++        finally:
++            container.close()
++    return size
++
++
++def check_libs(tree):
++    exports = {name[1:] for name in subprocess.check_output(
++        ['llvm-nm', '-gjU', tree / LIBS[0]]).splitlines()}
++    required = set()
++    for name in LIBS:
++        data = (tree / name).read_bytes()
++        magic, cpu, sub, kind = struct.unpack_from('<4I', data)
++        require((magic, cpu, sub & 0xffffff, kind) == (0xfeedfacf, 0x100000c, 2, 8 if name == METAL else 6), name)
++        require(b'/annibale/lib/' not in data and b'libvulkan' not in data, 'wrong backend path')
++        if name != METAL:
++            require(('/hakios/' + name).encode() in data, 'invalid install path')
++        if name != LIBS[0]:
++            imports = set(re.findall(rb'\x00(rwa_\w+)(?=\x00)', data))
++            if name in (METAL, LIBS[1]):
++                require(FUNCTION_REFLECTION <= imports, f'{name} lacks stitchable function reflection')
++            required.update(imports)
++            require(b'/hakios/lib/libannibaleair.dylib' in data, 'missing AIR path')
++    require(b'rwa_compute_get_reflection' in exports and b'rwa_texture_rotate' in required and not required - exports,
++            f'bad AIR/Metal pair: {required - exports}')
++    return len(required)
++
++
++def data_identity(directory, system_hash):
++    layout = json.loads((directory / 'post-reboot.json').read_text())
++    # System upgrades keep the original Data provisioning record and rollback image.
++    active = directory / 'ufs-deployment-current.json'
++    if not active.exists():
++        active = directory / 'ufs-deployment-01.json'
++    receipt = json.loads(active.read_text())
++    require(layout['model'] == 'PLQ110' and layout['gpt_readback'] and
++            receipt['darwin']['node'] == layout['partitions']['darwin']['node'] == 'sda16' and
++            receipt['darwin']['direct_readback_verified'] and receipt['darwin']['sha256'] == system_hash,
++            'expected a verified PLQ110 System deployment')
++    head = (directory / 'proposed-head.bin').read_bytes()
++    require(hashlib.sha256(head).hexdigest() == layout['current_gpt_sha256'][0], 'unverified GPT')
++    entries, stride, crc = struct.unpack_from('<III', head, 4096 + 80)
++    require(entries == 32 and stride == 128 and zlib.crc32(head[8192:12288]) == crc, 'unexpected GPT table')
++    var = layout['partitions']['darwin_var']
++    deployed = receipt['darwin_var']
++    entry = head[8192 + 16 * stride:8192 + 17 * stride]
++    start, end = struct.unpack_from('<QQ', entry, 32)
++    count = end - start + 1
++    require(entry[56:].decode('utf-16-le').rstrip('\0') == 'darwin_var' and
++            var['node'] == deployed['node'] == 'sda17' and deployed['direct_readback_verified'] and
++            start == var['start_lba'] and end == var['end_lba'] and count == deployed['container_blocks']
++            and count * 4096 == var['bytes'], 'Data partition mismatch')
++    with gzip.open(directory / 'darwin-var-empty-apfs-512m.gz', 'rb') as fp:
++        header = fp.read(4096)
++    require(hashlib.sha256(header).hexdigest() == deployed['superblock_sha256'] and
++            struct.unpack_from('<4sIQ', header, 32) == (b'NXSB', 4096, count) and any(header[72:88]),
++            'unverified Data superblock')
++    return dict(data_mode='apfs-rw', data_uuid_crc32=f'{zlib.crc32(header[72:88]):08x}',
++                data_start=start, data_blocks=count, gpt_crc32=f'{crc:08x}')
++
++
++def restore_resident_locationd(jobs, original, volume):
++    # System03 contains locationd, but its prebuilt UFS launchd cache omits the job.
++    label = 'com.apple.locationd'
++    executable = '/usr/libexec/locationd'
++    if any(job.get('Label') == label for job in jobs.values()) or not volume.lookup(executable):
++        return
++    path = f'/System/Library/LaunchDaemons/{label}.plist'
++    job = plistlib.loads((original / path.lstrip('/')).read_bytes())
++    require(job.get('Label') == label and job.get('ProgramArguments') == [executable],
++            'unexpected 24B156 locationd job')
++    require({'com.apple.locationd.spi', 'com.apple.locationd.synchronous'} <= job.get('MachServices', {}).keys(),
++            '24B156 locationd job lacks CoreMotion Mach services')
++    jobs[path] = job
++
++
++def restore_resident_powerlog(jobs, original, volume):
++    services = {
++        'PerfPowerServices': {'com.apple.powerlog-GRRRR-Lite', 'com.apple.powerlog.plxpclogger.xpc',
++                              'com.apple.powerlog_mover'},
++        'PerfPowerServicesExtended': {'com.apple.powerlog-GRRRR-FULL', 'com.apple.powerlogd.XPCService.xpc'},
++    }
++    restored = {}
++    for name, endpoints in services.items():
++        label = f'com.apple.{name}'
++        path = f'/System/Library/LaunchDaemons/{label}.plist'
++        executable = f'/usr/libexec/{name}'
++        job = plistlib.loads((original / path.lstrip('/')).read_bytes())
++        require(job.get('Label') == label and job.get('ProgramArguments') == [executable] and
++                volume.lookup(executable), f'24B156 {name} job or executable missing')
++        require(all(job.get('MachServices', {}).get(endpoint) is True for endpoint in endpoints),
++                f'24B156 {name} Mach services missing')
++        for other_path, other in {**jobs, **restored}.items():
++            if other_path == path:
++                require(other.get('Label') == label, f'unexpected launchd job at {path}')
++            else:
++                require(other.get('Label') != label and
++                        not (job['MachServices'].keys() & other.get('MachServices', {}).keys()),
++                        f'conflicting launchd service for {label} at {other_path}')
++        # Lite records usage from startup. Extended follows the stock PathState handoff.
++        restored[path] = job
++    jobs.update(restored)
++
++
++def stage_job_cache(system, tree, original, tap_args=None, wifi=False, wifi_test=False, ipa=None,
++                    battery_usage=False):
++    # Existing UFS installations have the original job cache. Use common's
++    # bindfs layout so the board job list can be updated with the RAM payload.
++    container = P['Container'](system)
++    try:
++        volume = P['pick_volume'](container, 'System')
++        directory = volume.lookup('/System/Library/xpc')[0]
++        target = tree / 'xpc'
++        target.mkdir()
++        for name, oid, kind in volume.dir_entries(directory):
++            require(kind == 8 and Path(name).name == name, 'unexpected xpc entry')
++            content = volume.inode(oid).contents()
++            if name == 'launchd.plist':
++                cache = plistlib.loads(content)
++                jobs = cache['LaunchDaemons']
++                removed = jobs.pop('/System/Library/LaunchDaemons/com.apple.nearbyd.plist', None)
++                require(removed is None or removed['Label'] == 'com.apple.nearbyd', 'unexpected UWB job')
++                require(jobs and all(job.get('Label') != 'com.apple.nearbyd' for job in jobs.values()),
++                        'unexpected UWB job alias')
++                restore_resident_locationd(jobs, original, volume)
++                if battery_usage:
++                    restore_resident_powerlog(jobs, original, volume)
++                if wifi:
++                    labels = {job.get('Label') for job in jobs.values()}
++                    for label in ('com.apple.wifid', 'com.apple.wifip2pd', 'com.apple.configd'):
++                        if label in labels:
++                            continue
++                        job_path = f'System/Library/LaunchDaemons/{label}.plist'
++                        job = plistlib.loads((original / job_path).read_bytes())
++                        require(job.get('Label') == label, f'unexpected launchd label for {label}')
++                        # Match common's mkjobs.py for explicitly selected jobs.
++                        job.pop('_LimitLoadToDeviceTree', None)
++                        job.pop('_Conclave', None)
++                        job.update(StandardErrorPath='/dev/console', StandardOutPath='/dev/console')
++                        jobs['/' + job_path] = job
++                if tap_args is not None:
++                    label = 'org.hakios.ace6.performance'
++                    require(all(job.get('Label') != label for job in jobs.values()), 'duplicate performance job')
++                    jobs[f'/System/Library/LaunchDaemons/{label}.plist'] = dict(
++                        Label=label, ProgramArguments=['/hakios/sbin/performance-touch', *tap_args],
++                        RunAtLoad=True, UserName='root', ProcessType='Interactive',
++                        StandardOutPath='/dev/console', StandardErrorPath='/dev/console')
++                if wifi:
++                    label = 'com.hakios.wifi'
++                    job = plistlib.loads((P['COMMON'] / 'userland/userland/launchd/wifi.plist').read_bytes())
++                    require(job['Label'] == label and job['ProgramArguments'] == ['/hakios/bin/net_test', 'wifi'],
++                            'common Wi-Fi configuration job changed')
++                    jobs[f'/System/Library/LaunchDaemons/{label}.plist'] = job
++                if wifi_test:
++                    label = 'org.hakios.ace6.wifi-test'
++                    jobs[f'/System/Library/LaunchDaemons/{label}.plist'] = dict(
++                        Label=label, ProgramArguments=['/hakios/sbin/wifi-test'],
++                        StartInterval=25, UserName='root',
++                        StandardOutPath='/dev/console', StandardErrorPath='/dev/console')
++                if ipa:
++                    ipa['add_job'](jobs)
++                content = plistlib.dumps(cache, fmt=plistlib.FMT_BINARY)
++            (target / name).write_bytes(content)
++        require((target / 'launchd.plist').is_file(), 'missing launchd cache')
++    finally:
++        container.close()
++
++
++def build_ufs_init(tmp, dest, shader_cache=False, extended_cache=False, presentation_perf=False,
++                   full_perf=False, wifi=False):
++    common = P['COMMON']
++    mini = common / 'lib/libmini'
++    init = RUNTIME / 'init.c'
++    definitions = [
++        '-D' + name for enabled, name in (
++            (shader_cache, 'ACE6_SHADER_CACHE'),
++            (extended_cache, 'ACE6_EXTENDED_SHADER_CACHE'),
++            (presentation_perf, 'ACE6_PRESENTATION_PERF'),
++            (full_perf, 'ACE6_FULL_PERFORMANCE'),
++            (wifi, 'ACE6_WIFI'),
++        ) if enabled
++    ]
++    clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
++    sdk = os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS27.3.sdk')
++    ld = os.environ.get('ROOT_LD', '/opt/unixnu-linux/CommandLineTools/usr/bin/ld')
++    objects = []
++    for source in (init, mini / 'mini.c', mini / 'start.S'):
++        obj = tmp / (source.stem + '.o')
++        subprocess.run([clang, '-target', 'arm64e-apple-ios27.2', '-isysroot', sdk, '-Os',
++                        '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-I', mini,
++                        *definitions, '-I', common, '-I', common / 'init', '-c', source, '-o', obj], check=True)
++        objects.append(obj)
++    subprocess.run([ld, '-static', '-arch', 'arm64e', '-platform_version', 'ios', '27.2', '27.3',
++                    '-e', '_start', '-adhoc_codesign', '-no_fixup_chains', '-pagezero_size',
++                    '0x100000000', '-o', dest, *objects], check=True)
++
++
++def build_input_bridge(tmp, dest, script_timeline, trace_screenshot):
++    source = P['COMMON'] / 'userland/userland/src'
++    inject = RUNTIME / 'inject26.c'
++    definitions = [
++        '-D' + name for enabled, name in (
++            (script_timeline, 'ACE6_SCRIPT_TIMELINE'),
++            (trace_screenshot, 'ACE6_TRACE_SCREENSHOT'),
++        ) if enabled
++    ]
++    clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
++    sdk = os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS27.3.sdk')
++    ld = os.environ.get('DARWIN_DYLIB_LD', '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld')
++    swaps = ('SwapBegin', 'SwapEnd', 'SwapSetLayer', 'SwapSetEventWait', 'SwapSetEventSignal')
++    subprocess.run([clang, '-target', 'arm64e-apple-ios27.2', '-isysroot', sdk, '-Os', '-fblocks',
++                    '-dynamiclib', f'-fuse-ld={ld}', '-Wl,-adhoc_codesign', '-I', source, '-I', BOARD / 'input', '-I', HERE,
++                    '-iquote', VT_HEADER, '-iquote', P['COMMON'] / 'drivers/board',
++                    '-framework', 'CoreFoundation', '-framework', 'IOKit', '-framework', 'IOSurface',
++                    '-lobjc', '-install_name', '/hakios/lib/libhakios26.dylib', *definitions,
++                    *(f'-Wl,-U,_IOMobileFramebuffer{name}' for name in swaps), inject, '-o', dest], check=True)
++
++
++def build_screenshot_log(tmp, dest):
++    clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
++    sdk = os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS27.3.sdk')
++    ld = os.environ.get('DARWIN_DYLIB_LD', '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld')
++    source = RUNTIME / 'screenshot-oslog.c'
++    subprocess.run([clang, '-target', 'arm64e-apple-ios27.2', '-isysroot', sdk, '-Os', '-fblocks',
++                    '-dynamiclib', f'-fuse-ld={ld}', '-Wl,-adhoc_codesign',
++                    '-DOSLOG_MASK_PRIVATE', '-DOSLOG_LINES=256',
++                    '-DOSLOG_MATCH=":Snapshotting]|:Capture]|:Screenshot]|Snapshot button triggering|screen capture|ScreenCapture|Render server|RenderDisplay|display snapshot|render_display|CASRender|CARenderServer|[com.apple.QuartzCore:|[com.apple.CoreAnimation:"',
++                    '-framework', 'CoreFoundation', '-lobjc',
++                    '-install_name', '/hakios/lib/' + dest.name, source, '-o', dest], check=True)
++
++
++def stage_environment(tree, registry=None):
++    """Stage the PLQ110 registry, SSC flag and BackBoard profile as a unit."""
++    registry_path = tree / SSC_REGISTRY
++    conf = tree / 'etc/inject.conf'
++    name = '/hakios/' + AMBIENT_LIBRARY
++    lines = [line for line in conf.read_text().splitlines()
++             if line.split(maxsplit=1)[:1] != [name]]
++    if registry is None and registry_path.is_file():
++        registry = registry_path
++    if registry is None:
++        (tree / ENVIRONMENT_MARKER).unlink(missing_ok=True)
++        (tree / AMBIENT_LIBRARY).unlink(missing_ok=True)
++        conf.write_text(''.join(line + '\n' for line in lines))
++        return {}
++
++    require(registry.is_file() and 8 <= registry.stat().st_size <= (4 << 20),
++            'missing or oversized PLQ110 SSC registry')
++    with registry.open('rb') as stream:
++        magic, entries = struct.unpack('<4sI', stream.read(8))
++    require(magic == b'SSR1' and 0 < entries <= 1024, 'invalid PLQ110 SSC registry header')
++    if registry != registry_path:
++        shutil.copyfile(registry, registry_path)
++    clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
++    sdk = os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS27.3.sdk')
++    ld = os.environ.get('DARWIN_DYLIB_LD', '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld')
++    subprocess.run([clang, '-target', 'arm64e-apple-ios27.2', '-isysroot', sdk, '-Os',
++                    '-Wall', '-Wextra', '-Werror', '-dynamiclib', f'--ld-path={ld}', '-Wl,-adhoc_codesign',
++                    '-framework', 'CoreFoundation', '-lobjc', '-install_name', name,
++                    RUNTIME / 'ambient-brightness.c', '-o', tree / AMBIENT_LIBRARY], check=True)
++    lines.append(f'{name} backboardd')
++    conf.write_text(''.join(line + '\n' for line in lines))
++    require(conf.stat().st_size < 4096, 'inject.conf exceeds the XNU configuration buffer')
++    (tree / ENVIRONMENT_MARKER).write_text('1\n')
++    return {path: sha(tree / path) for path in (AMBIENT_LIBRARY, SSC_REGISTRY, ENVIRONMENT_MARKER)}
++
++
++def touch_arguments(cmd, fast, kernel):
++    if not fast:
++        return cmd
++    require(b'ace6-touch: report GPIO half_us=' in kernel, 'kernel lacks S3910 report timing selection')
++    require(re.search(r'(?:^| )ace6_perf=[1-9]\d*(?: |$)', cmd),
++            '--fast-touch requires adaptive touch polling')
++    return cmd + ' ts_fast=1'
++
++
++def dpu_arguments(cmd, mode, kernel):
++    if mode is None:
++        return cmd
++    require(b'fb dpu: slots=' in kernel, 'kernel lacks PLQ110 DPU slot reporting')
++    require(' fb_flip=2 ' in cmd, 'DPU profiles require the two-slot base configuration')
++    if mode == 'mix':
++        require(b'fb dpu: mix=' in kernel and b'blend_dpu' in kernel, 'kernel lacks DPU layer mixing')
++        require(' fb_rows=0 ' in cmd, 'DPU layer mixing requires full-frame writes')
++        return cmd.replace(' fb_flip=2 ', ' fb_flip=4 ')
++    if mode == 'triple':
++        require(' fb_rows=0 ' in cmd, 'three-slot scanout requires full-frame writes')
++        return cmd.replace(' fb_flip=2 ', ' fb_flip=3 ')
++    require(mode == 'scale' and b'fb_dpu_scale' in kernel, 'missing QSEED scaler')
++    # The kernel defaults to dirty rows. Reuse the space in the boot string.
++    return re.sub(r' fb_rows=[01] ', ' fb_dpu_scale=1 ', cmd)
++
++
++def kernel_tap_arguments(script):
++    args = []
++    first_wait = True
++    for lineno, line in enumerate(script.splitlines(), 1):
++        fields = line.split()
++        if not fields or fields[0].startswith('#'):
++            continue
++        if fields[0] == 'wait' and len(fields) == 2:
++            seconds = float(fields[1])
++            require(0 <= seconds <= 60, f'invalid wait on line {lineno}')
++            # The prior run started backboardd's 25-second wait around 26s in XNU time.
++            args.extend(['wait-boot' if first_wait else 'wait', str(seconds + 26 if first_wait else seconds)])
++            first_wait = False
++        elif fields[0] == 'swipe' and len(fields) == 6 and not first_wait:
++            coords = [float(value) / 100 for value in fields[1:5]]
++            duration = int(fields[5])
++            require(all(0 <= coord <= 1 for coord in coords) and 1 <= duration <= 5000,
++                    f'invalid swipe on line {lineno}')
++            args.extend(['scene', str(lineno), *map(str, coords), str(duration)])
++        else:
++            raise ValueError(f'expected a wait or swipe on line {lineno}')
++    require(1 <= args.count('scene') <= 64, 'expected 1 to 64 kernel touch gestures')
++    return args
++
++
++def build_kernel_touch(tmp, dest, qualify=False):
++    source = P['COMMON'] / 'userland/userland/src'
++    player = RUNTIME / 'rwtouch.c'
++    clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
++    sdk = os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS27.3.sdk')
++    ld = os.environ.get('DARWIN_DYLIB_LD', '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld')
++    build = [clang, '-target', 'arm64e-apple-ios27.2', '-isysroot', sdk, '-Os',
++             f'-fuse-ld={ld}', '-Wl,-adhoc_codesign']
++    if qualify:
++        build.append('-DACE6_QUALIFY_PERFORMANCE')
++        subprocess.run([*build, '-Wall', '-Werror', RUNTIME / 'PerformanceQualification.c',
++                        '-o', dest.parent / 'performance-qualification'], check=True)
++    subprocess.run([*build, '-I', source, player, '-o', dest], check=True)
++
++
++def build_shader_cache_registration(tmp, dest, extended_cache=False, presentation_perf=False,
++                                    pipeline_cache=False):
++    source = USERLAND / 'shader-registration/sb_metal_experiment.m'
++    clang = Path(os.environ.get('CC_IOS', '/opt/unixnu-linux/llvm/bin/clang'))
++    sdk = os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS27.3.sdk')
++    ld = os.environ.get('DARWIN_DYLIB_LD', '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld')
++    subprocess.run([clang, '-target', 'arm64e-apple-ios27.2', '-isysroot', sdk, '-Os',
++                    f'-fuse-ld={ld}', '-Wl,-adhoc_codesign', '-fno-objc-arc', '-fblocks',
++                    '-framework', 'Foundation', '-framework', 'IOKit', '-framework', 'Metal',
++                    '-framework', 'UIKit', '-lobjc', '-I', RUNTIME, '-dynamiclib',
++                    *(['-DACE6_EXTENDED_SHADER_CACHE'] if extended_cache else []),
++                    *(['-DACE6_PRIVATE_AIR_CACHE'] if presentation_perf else []),
++                    *(['-DACE6_PRIVATE_PIPELINE_CACHE'] if pipeline_cache else []),
++                    '-install_name', '/hakios/' + LIBS[2], source, '-o', dest], check=True)
++
++
++def wifi_firmware(directory, qdss_required):
++    provenance = json.loads((directory / 'provenance.json').read_text())
++    bdf = provenance['bdf']
++    require(provenance['model'] == 'PLQ110' and provenance['pci_id'] == '17cb:1107'
++            and bdf == ('bdwlang.elf' if provenance['rfid'] == 5 else 'bdwlan.elf'), 'wrong Wi-Fi firmware board')
++    files = provenance['files']
++    required = {'amss20.bin', 'phy_ucode20.elf', 'regdb.bin', bdf}
++    if qdss_required:
++        required.add('qdss_trace_config_v2.cfg')
++    require(set(files) == required, 'Wi-Fi firmware set does not match the kernel')
++    for name, record in files.items():
++        path = directory / name
++        source = '/odm/etc/wifi/kiwi' if name in (bdf, 'regdb.bin') else '/vendor/firmware_mnt/image/kiwi'
++        require(record['source'] == f'{source}/{name}', f'unexpected firmware source for {name}')
++        require(0 < path.stat().st_size == record['size'] and sha(path) == record['sha256'], name)
++    mac = (directory / 'mac').read_text().strip()
++    require(re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', mac) is not None, 'invalid Wi-Fi address format')
++    address = bytes.fromhex(mac.replace(':', ''))
++    require(any(address) and (address[0] & 1) == 0, 'invalid factory Wi-Fi address')
++    return provenance, mac
++
++
++def stage_wifi_config(tree, tmp):
++    source = RUNTIME / 'net_test.m'
++    clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
++    sdk = os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS27.3.sdk')
++    ld = os.environ.get('DARWIN_DYLIB_LD', '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld')
++    target = tree / 'bin/net_test'
++    target.parent.mkdir(exist_ok=True)
++    subprocess.run([clang, '-target', 'arm64e-apple-ios27.2', '-isysroot', sdk, '-Os',
++                    f'--ld-path={ld}', '-Wl,-adhoc_codesign', '-fobjc-arc', '-framework', 'Foundation',
++                    '-framework', 'SystemConfiguration', '-framework', 'Network', source, '-o', target], check=True)
++    settings = 'lib/libace6-wifi-settings.dylib'
++    barrier = RUNTIME / 'cb_barrier.c'
++    subprocess.run([clang, '-target', 'arm64e-apple-ios27.2', '-isysroot', sdk, '-Os', '-dynamiclib',
++                    f'--ld-path={ld}', '-Wl,-adhoc_codesign', '-fblocks', '-framework', 'CoreFoundation',
++                    '-lobjc', '-install_name', '/hakios/' + settings,
++                    BOARD / 'wifi/WifiSettings.c', barrier, '-o', tree / settings], check=True)
++    conf = tree / 'etc/inject.conf'
++    require(settings not in conf.read_text(), 'duplicate Wi-Fi Settings registration')
++    with conf.open('a') as stream:
++        stream.write(f'/hakios/{settings} Preferences\n')
++
++
++def stage_wifi_test(tree, credentials):
++    values = json.loads(credentials.read_text())
++    ssid, password = (values[key].encode('ascii') for key in ('ssid', 'password'))
++    fallback = values.get('fallback', '').encode('ascii')
++    scan_frequency = values.get('scan_frequency')
++    require(1 <= len(ssid) <= 32 and len(fallback) <= 32 and 8 <= len(password) <= 63,
++            'invalid WPA2 test network profile')
++    require(scan_frequency is None or isinstance(scan_frequency, int) and 2412 <= scan_frequency <= 7125,
++            'invalid preferred Wi-Fi scan frequency')
++    fixture = tree / 'fw/ace6-wifi-test.plist'
++    profile = {'ssid': ssid.decode(), 'password': password.decode()}
++    if scan_frequency is not None:
++        hint = fixture.with_name('ace6-wifi-scan.bin')
++        hint.write_bytes(struct.pack('<H', scan_frequency) + ssid)
++        hint.chmod(0o600)
++    if fallback and fallback != ssid:
++        profile['fallback'] = fallback.decode()
++    fixture.write_bytes(plistlib.dumps(profile, fmt=plistlib.FMT_BINARY))
++    fixture.chmod(0o600)
++    clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
++    sdk = os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS27.3.sdk')
++    ld = os.environ.get('DARWIN_DYLIB_LD', '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld')
++    target = tree / 'sbin/wifi-test'
++    subprocess.run([clang, '-target', 'arm64e-apple-ios27.2', '-isysroot', sdk, '-Os',
++                    f'--ld-path={ld}', '-Wl,-adhoc_codesign', '-fobjc-arc', '-fblocks', '-framework', 'Foundation',
++                    '-framework', 'SystemConfiguration', BOARD / 'wifi/WifiLeaseProbe.m',
++                    '-o', target], check=True)
++
++
++def auxiliary(base, build, output, tmp, ufs_root=False, tap_script=None, kernel_taps=False,
++              shader_cache=False, extended_cache=False, presentation_perf=False, pipeline_cache=False,
++              full_perf=False, wifi=None, original=None, wifi_test=None, ipa=None, trace_screenshot=False,
++              vpu_firmware=None, torch=False, ssc_registry=None, battery_usage=False):
++    tree = tmp / 'aux'
++    tree.mkdir()
++    P['extract_auxiliary'](base / 'auxiliary.apfs', tree)
++    (tree / 'taps.txt').unlink(missing_ok=True)
++    (tree / 'sbin/performance-touch').unlink(missing_ok=True)
++    tap_args = None
++    if kernel_taps:
++        tap_args = kernel_tap_arguments(tap_script.read_text(encoding='utf8'))
++        build_kernel_touch(tmp, tree / 'sbin/performance-touch', full_perf)
++    elif tap_script is not None:
++        require(tap_script.is_file(), f'missing tap script: {tap_script}')
++        shutil.copyfile(tap_script, tree / 'taps.txt')
++    input_bridge = 'lib/libhakios26.dylib'
++    build_input_bridge(tmp, tree / input_bridge, tap_script is not None and not kernel_taps, trace_screenshot)
++    if ufs_root:
++        build_ufs_init(tmp, tree / 'sbin/init', shader_cache, extended_cache, presentation_perf, full_perf, bool(wifi))
++        stage_job_cache(base / 'system-24b156.apfs', tree, original, tap_args, wifi,
++                        bool(wifi_test), ipa, battery_usage)
++    require(not any('vulkan' in p.name.lower() or 'HakiosMetal' in p.name or p.name == 'rc.gpu'
++                    for p in tree.rglob('*')), 'legacy graphics in base auxiliary image')
++    keyboard = runpy.run_path(str(BOARD / 'seed-keyboard-ios26.py'))['seed_keyboard'](tree)
++    conf = tree / 'etc/inject.conf'
++    require('libhakios26.dylib backboardd SpringBoard' in conf.read_text()
++            and 'sbmetal' not in conf.read_text(), 'unexpected RAM jobs')
++    registration = REGISTER.rstrip() + ' WidgetRenderer_Default\n' if extended_cache else REGISTER
++    files = {input_bridge: sha(tree / input_bridge)}
++    if trace_screenshot:
++        log = 'lib/libace6-screenshot-log.dylib'
++        build_screenshot_log(tmp, tree / log)
++        registration += f'/hakios/{log} SpringBoard backboardd ScreenshotServicesService\n'
++        files[log] = sha(tree / log)
++    # The base may already contain a registration from the resident build.
++    vt_path = '/hakios/' + VT_LIBRARY
++    inherited = ''.join(line for line in conf.read_text().splitlines(keepends=True)
++                        if line.split(maxsplit=1)[:1] != [vt_path])
++    (tree / 'fw').mkdir(exist_ok=True)
++    if vpu_firmware is not None:
++        build_video_toolbox(tree / VT_LIBRARY)
++        files[VT_LIBRARY] = sha(tree / VT_LIBRARY)
++        registration = f'{vt_path} mediaserverd videocodecd com.apple.WebKit.GPU\n' + registration
++        shutil.copyfile(vpu_firmware, tree / VPU_FIRMWARE)
++        files[VPU_FIRMWARE] = sha(tree / VPU_FIRMWARE)
++        require(files[VPU_FIRMWARE] == sha(vpu_firmware), 'Iris firmware copy mismatch')
++    else:
++        (tree / VT_LIBRARY).unlink(missing_ok=True)
++        (tree / VPU_FIRMWARE).unlink(missing_ok=True)
++    conf.write_text(registration + inherited)
++    torch_digest = stage_torch_bridge(tree, torch)
++    if torch_digest:
++        files[TORCH_LIBRARY] = torch_digest
++    files.update(stage_environment(tree, ssc_registry))
++    for name in (*LIBS, 'lib/AnnibaleMetal.bundle/Info.plist'):
++        dest = tree / name
++        dest.parent.mkdir(exist_ok=True, parents=True)
++        if shader_cache and name == LIBS[2]:
++            build_shader_cache_registration(tmp, dest, extended_cache, presentation_perf, pipeline_cache)
++        else:
++            shutil.copy2(build / name, dest)
++        files[name] = sha(dest)
++    records = {item['name']: item['sha256'] for item in json.loads((FW / 'provenance.json').read_text())['records']}
++    for suffix in ('gmu.bin', 'sqe.fw', 'aqe.fw', 'zap.mbn'):
++        name = 'gen80000_' + suffix
++        require(sha(FW / name) == records[name], name)
++        shutil.copyfile(FW / name, tree / 'fw' / name)
++        files['fw/' + name] = records[name]
++    if wifi:
++        stage_wifi_config(tree, tmp)
++        directory, provenance = wifi
++        for name, record in provenance['files'].items():
++            shutil.copyfile(directory / name, tree / 'fw' / name)
++            require(sha(tree / 'fw' / name) == record['sha256'], name)
++    if wifi_test:
++        stage_wifi_test(tree, wifi_test)
++    ipa_files = ipa['stage'](tree, tmp) if ipa else None
++    subprocess.run([sys.executable, P['APFS_TOOLS'] / 'mkapfs.py', '-z', '--plain', 'fw',
++                    '-o', output, f'Hakios={tree}'], check=True)
++    replay = tmp / 'readback'
++    replay.mkdir()
++    P['extract_auxiliary'](output, replay)
++    for path in tree.rglob('*'):
++        copy = replay / path.relative_to(tree)
++        require(copy.stat().st_mode == path.stat().st_mode, path)
++        if path.is_file():
++            require(sha(path) == sha(copy), path)
++    container = P['Container'](output)
++    try:
++        vol = P['pick_volume'](container, 'Hakios')
++        for path in (tree / 'fw').iterdir():
++            ino = vol.inode(vol.lookup('/fw/' + path.name)[0])
++            require(ino.decmpfs is None, f'compressed firmware: {path.name}')
++    finally:
++        container.close()
++    return files, sha(keyboard), check_libs(replay), ipa_files
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('out', type=Path)
++    parser.add_argument('--profile', action='store_true', help='K90 frame-split touch_lat timeline')
++    parser.add_argument('--fast-touch', action='store_true', help='Qualify S3910 GPIO report timing at startup')
++    parser.add_argument('--dpu', choices=('triple', 'scale', 'mix'),
++                        help='Test three slots, dual-VIG scaling or NV12 + BGRA hardware mixing')
++    parser.add_argument('--ramlog', action='store_true', help='PLQ110 reserved RAM exit log, requires rooted Android for retrieval')
++    parser.add_argument('--trace-init', action='store_true', help='Allow time to read USB logs during GPU initialization')
++    parser.add_argument('--speaker-firmware', type=Path, help='Local PLQ110 ADSP firmware tar or packed container')
++    battery = parser.add_mutually_exclusive_group()
++    battery.add_argument('--battery-telemetry', action='store_true',
++                         help='Enable PLQ110 SN28Z729 hardware I2C and PMIC GLINK USB telemetry')
++    battery.add_argument('--battery-gpio', action='store_true',
++                         help='Use the PLQ110 GPIO gauge path for comparison')
++    battery.add_argument('--battery-sdp-qualify', action='store_true',
++                         help='Compare the PLQ110 SDP charge policy without programming the charger')
++    battery.add_argument('--battery-sdp-policy', action='store_true',
++                         help='Enable authenticated PLQ110 SDP charging with native protection votes')
++    parser.add_argument('--battery-usage', action='store_true',
++                        help='Qualify the 24B156 PowerLog producer on an existing UFS System')
++    parser.add_argument('--ssc-registry', type=Path,
++                        help='Local PLQ110 SSC bundle (defaults to inputs/ace6-ssc.bin or the base bundle)')
++    parser.add_argument('--wifi-firmware', type=Path, help='PLQ110 firmware and MAC collected by wifi/read-factory.py')
++    parser.add_argument('--wifi-test', type=Path, help='JSON credentials for a one-boot WPA2 test network')
++    video = parser.add_mutually_exclusive_group()
++    video.add_argument('--vpu-firmware', type=Path,
++                       help='Override ios26-work/inputs/vpu35_4v.mbn for Wi-Fi/UFS boots')
++    video.add_argument('--no-iris', action='store_true', help='Omit Iris firmware and VT bridge for diagnostics')
++    parser.add_argument('--return-after', type=int, default=180,
++                        help='Timed return in seconds, or 0 for manual return')
++    parser.add_argument('--ipa-installer', action='store_true', help='Stage K90 TrollStore on UFS Data boots')
++    parser.add_argument('--trace-screenshot', action='store_true', help='Observe SpringBoard screenshot request and capture')
++    storage = parser.add_mutually_exclusive_group()
++    storage.add_argument('--ufs-scan', action='store_true', help='PLQ110 read-only UFS capacity and GPT scan with the RAM root')
++    storage.add_argument('--ufs-read-test', action='store_true', help='Read both ends of each iOS partition under the RAM root')
++    storage.add_argument('--ufs-root', action='store_true', help='Small Boot md0 and an existing read-only Darwin System on UFS')
++    parser.add_argument('--ufs-data', type=Path, help='Deployment directory for the provisioned APFS Data partition')
++    parser.add_argument('--ufs-nvram', action='store_true', help='Keep CHRP NVRAM in the provisioned darwin_nvram partition')
++    parser.add_argument('--ufs-queue-mutex', action='store_true', help='Use XNU mutex handoff on the UFS runtime queue')
++    performance = parser.add_mutually_exclusive_group()
++    performance.add_argument('--joint-perf', action='store_true', help='Enable PLQ110 display priority, eight GPU submissions and UFS DMA batching')
++    performance.add_argument('--joint-perf-extended', action='store_true',
++                             help='Also enable display row tracking, backdrop caching, GPU floor 4 and 256 KiB UFS transfers')
++    performance.add_argument('--joint-perf-interactive', action='store_true',
++                             help='Use interaction-aware CPU placement, PLQ110 full redraw and UFS hybrid waits')
++    performance.add_argument('--joint-perf-latency', action='store_true',
++                             help='Enable PLQ110 adaptive touch, three display threads, shader caches and shorter UFS waits')
++    performance.add_argument('--joint-perf-grouped-io', action='store_true',
++                             help='Use UFS read grouping, a 3.5 GHz CPU cap, two display threads and expanded shader caching')
++    performance.add_argument('--joint-perf-presentation', action='store_true',
++                             help='Pair K90 SDR headroom and private stitched AIR caching with UFS completion interrupts')
++    performance.add_argument('--joint-perf-delivery', action='store_true',
++                             help='Enable private pipeline prewarm, paced frame capture and lower UFS timer overhead')
++    performance.add_argument('--joint-perf-handoff', action='store_true',
++                             help='Reduce display and UFS handoff latency, verify SCMI recovery and log pipeline replay')
++    performance.add_argument('--joint-perf-final', action='store_true',
++                             help='Use the PLQ110 handoff profile with GPU IFPC and verified UFS Auto-Hibern8')
++    performance.add_argument('--joint-perf-full', action='store_true',
++                             help='Exercise async UFS, PSCI deep idle and the K90 VM configuration together')
++    parser.add_argument('--psci-idle', choices=('off', 'c4', 'cl5'),
++                        help='Select idle depth for --joint-perf-full (default: cl5)')
++    parser.add_argument('--ufs-serialized', action='store_true',
++                        help='Use the serialized UFS data path with --joint-perf-full')
++    parser.add_argument('--boot-dictionaries', action='store_true',
++                        help='Supply missing 24B156 input dictionaries on a package-local Boot volume')
++    parser.add_argument('--torch', action=argparse.BooleanOptionalAction,
++                        help='Include the PLQ110 flashlight bridge (default: on with a compatible kernel)')
++    parser.add_argument('--tap-script', type=Path,
++                        help='Embed a scripted touch sequence in the auxiliary APFS image')
++    parser.add_argument('--kernel-taps', action='store_true',
++                        help='Run the tap script through the kernel touch device on UFS boots')
++    parser.add_argument('--kernel', type=Path,
++                        help='Use a specific compiled kernel instead of build/kernel/mach.development.bcm2837')
++    parser.add_argument('--base', type=Path, default=RESIDENT / 'desktop-expanded-direct-metal-system-02')
++    parser.add_argument('--stage1', type=Path, default=RESIDENT / 'desktop-expanded-a830-keyboard-01')
++    parser.add_argument('--build', type=Path, default=Path('/root/ace6-direct26/k90'))
++    parser.add_argument('--original', type=Path, default=Path('/root/hakios26-24b156/rootfs'))
++    args = parser.parse_args()
++    require(not args.ufs_data or args.ufs_root, '--ufs-data requires --ufs-root')
++    require(not args.battery_usage or args.ufs_data, '--battery-usage requires the writable UFS Data volume')
++    require(not args.ufs_nvram or args.ufs_data, '--ufs-nvram requires --ufs-data')
++    require(not args.speaker_firmware or args.wifi_firmware, '--speaker-firmware requires the Wi-Fi SMMU startup profile')
++    battery_geni = args.battery_telemetry or args.battery_sdp_qualify or args.battery_sdp_policy
++    require(not args.battery_sdp_policy or args.ufs_root, 'PLQ110 SDP policy requires the UFS System root')
++    require(not (battery_geni or args.battery_gpio) or args.speaker_firmware,
++            'PLQ110 battery telemetry requires the local ADSP firmware')
++    require(not args.wifi_firmware or args.ufs_data, '--wifi-firmware requires the UFS Data volume')
++    require(not args.wifi_test or args.wifi_firmware, '--wifi-test requires --wifi-firmware')
++    require(0 <= args.return_after <= 2147483647, 'invalid --return-after seconds')
++    require(not args.vpu_firmware or args.wifi_firmware, '--vpu-firmware requires the Wi-Fi SMMU startup profile')
++    if args.wifi_firmware and not args.no_iris:
++        args.vpu_firmware = args.vpu_firmware or P['WORK'] / 'inputs/vpu35_4v.mbn'
++        require(args.vpu_firmware.is_file() and args.vpu_firmware.stat().st_size > 0,
++                f'missing or empty Iris firmware: {args.vpu_firmware}')
++    require(not args.ipa_installer or args.ufs_data, '--ipa-installer requires the UFS Data volume')
++    ipa = runpy.run_path(str(BOARD / 'ipa/package.py')) if args.ipa_installer else None
++    require(not args.ufs_queue_mutex or args.ufs_root, '--ufs-queue-mutex requires --ufs-root')
++    require(not args.psci_idle or args.joint_perf_full, '--psci-idle requires --joint-perf-full')
++    require(not args.ufs_serialized or args.joint_perf_full, '--ufs-serialized requires --joint-perf-full')
++    psci_idle = args.psci_idle or 'cl5'
++    final_perf = args.joint_perf_final or args.joint_perf_full
++    handoff_perf = args.joint_perf_handoff or final_perf
++    delivery_perf = args.joint_perf_delivery or handoff_perf
++    presentation_perf = args.joint_perf_presentation or delivery_perf
++    grouped_io = args.joint_perf_grouped_io or presentation_perf
++    latency_perf = args.joint_perf_latency or grouped_io
++    interactive_perf = args.joint_perf_interactive or latency_perf
++    wide_perf = args.joint_perf_extended or interactive_perf
++    joint_perf = args.joint_perf or wide_perf
++    require(not joint_perf or args.ufs_root, 'joint performance profiles require --ufs-root')
++    require(not interactive_perf or args.ufs_queue_mutex, 'interactive performance profiles require --ufs-queue-mutex')
++    require(not latency_perf or args.ufs_data, '--joint-perf-latency requires --ufs-data')
++    require(not args.boot_dictionaries or args.ufs_root, '--boot-dictionaries requires --ufs-root')
++    require(not args.tap_script or args.profile, '--tap-script requires --profile')
++    require(not args.kernel_taps or args.tap_script and args.ufs_root, '--kernel-taps requires --tap-script and --ufs-root')
++    # Preserve a workspace junction in the relative path consumed by Windows.
++    base, out = args.base.absolute(), args.out.resolve()
++    require(not out.exists(), f'refusing to overwrite {out}')
++    sources = {
++        name: subprocess.check_output(['git', '-C', PROJECT / name, 'rev-parse', 'HEAD'], text=True).strip()
++        for name in ('hackios-xnu-kernel', 'hackios-xnu-userland', 'TrollStore')
++    }
++    reflection = 'air_metal_reflection.h'
++    abi = sha(USERLAND / 'metal' / reflection)
++    require(abi == sha(args.build / 'mesa-26.2.5/src/compiler/air' / reflection), 'AIR reflection ABI mismatch')
++    if presentation_perf:
++        for name in (LIBS[1], METAL):
++            require(b'ACE6_STITCHED_AIR_CACHE_DIR' in (args.build / name).read_bytes(),
++                    f'{name} requires ACE6_PRIVATE_AIR_CACHE=1 build-metal.sh')
++    if delivery_perf:
++        for name in (LIBS[1], METAL):
++            require(b'ACE6_PIPELINE_CACHE_DIR' in (args.build / name).read_bytes(),
++                    f'{name} requires ACE6_PRIVATE_PIPELINE_CACHE=1 build-metal.sh')
++    system = base / 'system-24b156.apfs'
++    root = base / 'boot-24b156.apfs' if args.ufs_root else system
++    size = root.stat().st_size
++    require(0 < size <= 0x138000000 and size % 16384 == 0, 'invalid RAM window')
++    hashes = {n: h for h, n in (line.split() for line in (base / 'SHA256SUMS').read_text().splitlines())}
++    for path in dict.fromkeys((base / 'auxiliary.apfs', base / 'identity.bin', root, system)):
++        require(sha(path) == hashes[path.name], path)
++    models, shaders = check_root(system, args.original, full=args.ufs_root)
++    resource_manifest = None
++    if args.ufs_root:
++        check_boot(root, system)
++        with system.open('rb') as fp:
++            header = fp.read(4096)
++        magic, block_size, blocks = struct.unpack_from('<4sIQ', header, 32)
++        require(magic == b'NXSB' and block_size == 4096 and blocks * block_size == system.stat().st_size,
++                'System must be a single complete APFS container')
++        header_crc = zlib.crc32(header)
++        audit_path = base / 'resource-audit.json'
++        if audit_path.is_file():
++            audit = json.loads(audit_path.read_text())
++            resource_manifest = audit['new_resource_manifest_sha256']
++            require(audit['build'] == '24B156' and not audit['problems'] and resource_manifest
++                    and audit['system_sha256'] == hashes[system.name] and audit['system_bytes'] == blocks * block_size,
++                    'System does not match its resource audit')
++    kernel = args.kernel or args.build / 'kernel/mach.development.bcm2837'
++    raw = kernel.read_bytes()
++    for marker in (b'AnnibaleMetalDevice', b'AnnibaleGPU registered with A830 BOs', b'oem stop',
++                   b'ace6_direct_capture', b'ace6_sched', b'direct: cores at', b'direct: cpu %u at'):
++        require(marker in raw, f'missing {marker}')
++    if args.vpu_firmware:
++        for marker in (b'/dev/annibale-iris', b'vpu35_4v.mbn',
++                       b'SM8750 Iris VPU v3.5 online'):
++            require(marker in raw, f'kernel lacks Iris marker {marker!r}')
++    segments, entry, chains, pac, dyld = P['inspect_macho'](raw)
++    require(pac and not dyld and chains and min(s[0] for s in segments) == 0xfffffff007004000,
++            'bad arm64e kernel')
++    fixups = P['kernel_fixups'](chains, segments)
++    require(fixups == 5, 'unexpected common fixups')
++    # Use the same RAMFS and compressor budget as the v126 desktop, with no legacy GPU switches.
++    cmd = ('rd=md0 cpus=8 ufs=0 buttons=1 touchscreen=1 gpu=0 launchd_unsecure_cache=1 '
++           'cpufreq=1 cpufreq_mhz=3100 ace6_sched=1 '
++           f'loader_return_after={args.return_after} caenv=CA_DISABLE_BACKDROP_CACHE=1 '
++           'caenv=CA_DISABLE_FILTER_MERGING=1 caenv=CA_DISABLE_TILE_SHADERS=1 '
++           'caenv=CA_DISABLE_INLINE_SDFS=1 '
++           'vm_compression_limit=131072 kern.compressor_pool_multiplier=6 ' + GPU_ARGS)
++    if ipa:
++        require(b'ipa-result' in raw and b'oem hold-return' in raw, 'kernel lacks the USB IPA inbox')
++        cmd = cmd.replace(' ace6_usb=1 ', ' ace6_usb=2 ')
++    if not args.kernel_taps and not args.wifi_firmware:
++        cmd += ' taps=1'
++    if args.ufs_scan or args.ufs_root or args.ufs_read_test:
++        require(b'ace6_ufs_ro' in raw and b'ace6-ufs: GPT' in raw, 'missing PLQ110 UFS scan')
++        if args.ufs_read_test:
++            require(b'ace6-ufs: partition read test' in raw, 'missing partition read test')
++            cmd += ' ace6_ufs_ro=3'
++            ufs_mode = 'read-test'
++        elif args.ufs_root:
++            require(b'ace6_nx_crc' in raw, 'kernel lacks UFS System header verification')
++            cmd += f' ace6_ufs_ro=2 root_apfs=ufs_darwin ace6_nx_crc=0x{header_crc:08x}'
++            ufs_mode = 'root-ro'
++        else:
++            cmd += ' ace6_ufs_ro=1'
++            ufs_mode = 'scan'
++    if args.ufs_data:
++        require(b'ace6_data' in raw and b'apfs-rw:' in raw, 'kernel lacks APFS Data support')
++        identity_args = data_identity(args.ufs_data, hashes[system.name])
++        cmd += (' ace6_data=1 ace6_var_id=0x{data_uuid_crc32} ace6_gpt=0x{gpt_crc32}'
++                ' ace6_var_lba={data_start} ace6_var_n={data_blocks} var_apfs=1').format(**identity_args)
++    if args.ufs_nvram:
++        require(b'ace6-nvram: controller registered' in raw, 'kernel lacks UFS NVRAM support')
++        cmd += ' ace6_nvram=1'
++    if args.ufs_queue_mutex:
++        require(b'ace6_ufs_mutex' in raw, 'kernel lacks the UFS queue mutex')
++        cmd += ' ace6_ufs_mutex=1'
++    if joint_perf:
++        for marker in (b'fb_pri', b'adreno8_inflight', b'ace6_ufs_dma_batch'):
++            require(marker in raw, f'kernel lacks {marker}')
++        cmd = cmd.replace(' adreno8_inflight=4 ', ' adreno8_inflight=8 ')
++        cmd += ' fb_pri=92'
++        if wide_perf:
++            for marker in (b'fb_rows', b'adreno8_floor', b'ace6-ufs: transfer max_kib='):
++                require(marker in raw, f'kernel lacks {marker}')
++            cmd = cmd.replace(' caenv=CA_DISABLE_BACKDROP_CACHE=1 ', ' ')
++            cmd += ' ace6_ufs_dma_batch=2 adreno8_floor=4'
++        else:
++            cmd += ' ace6_ufs_dma_batch=1'
++        if args.joint_perf_extended:
++            cmd = cmd.replace(' fb_rows=0 ', ' fb_rows=1 ')
++        if interactive_perf:
++            for marker in (b'interactive cluster placement enabled', b'ace6_ufs_sleep'):
++                require(marker in raw, f'kernel lacks {marker}')
++            cmd = cmd.replace(' ace6_sched=1 ', ' ace6_sched=2 ')
++            for name in ('FILTER_MERGING', 'INLINE_SDFS'):
++                cmd = cmd.replace(f' caenv=CA_DISABLE_{name}=1 ', ' ')
++            cmd += ' ace6_ufs_sleep=1'
++        if latency_perf:
++            for marker in (b'per-cluster placement enabled', b'adaptive 2/8 ms polling enabled', b'fb_src_tl'):
++                require(marker in raw, f'kernel lacks {marker}')
++            cmd = cmd.replace(' ace6_sched=2 ', ' ace6_sched=3 ')
++            if grouped_io:
++                require(b'metadata cluster=' in raw, 'kernel lacks APFS UFS read grouping')
++                require(b'oem ufs-log-received' in raw, 'kernel lacks UFS exit log acknowledgement')
++                cmd = cmd.replace(' cpufreq_mhz=3100 ', ' cpufreq_mhz=3500 ')
++                cmd += ' ace6_perf=2'
++                if presentation_perf:
++                    require(b'completion IRQ %u enabled=' in raw, 'kernel lacks UFS completion interrupts')
++                    cmd += f' ace6_ufs_irq={3 if args.joint_perf_handoff else 2 if delivery_perf else 1}'
++                if delivery_perf:
++                    require(b'ace6_fb_delivery' in raw and b'completion IRQ fallback_us=' in raw,
++                            'kernel lacks frame delivery or UFS fallback tuning')
++                    cmd += f' ace6_fb_delivery={2 if handoff_perf else 1}'
++                if handoff_perf:
++                    require(b'ace6_cpu_restore_retry' in raw and b'completion IRQ first_check_us=250' in raw,
++                            'kernel lacks the SCMI retry or UFS first completion check')
++                    for library in (LIBS[1], METAL):
++                        require(b'ace6-prewarm:' in (args.build / library).read_bytes(),
++                                f'{library} lacks USB replay statistics')
++                    cmd += ' ace6_cpu_restore_retry=1'
++                if final_perf:
++                    require(b'ace6_ufs_ahit' in raw and b'adreno8_ifpc' in raw,
++                            'kernel lacks UFS Auto-Hibern8 or Adreno IFPC')
++                    cmd += ' ace6_ufs_ahit=1 adreno8_ifpc=1'
++                if args.joint_perf_full:
++                    for marker in (b'ace6-ufs: async slots=', b'ace6-perf: early vnode target=', b'ace6-psci: C4='):
++                        require(marker in raw, f'kernel lacks {marker}')
++                    # Leave space for the loader's own boot arguments.
++                    cmd = cmd.replace(' adreno8_fine=0 ', ' ')
++                    if args.ufs_serialized:
++                        cmd += {'off': '', 'c4': ' psci_idle=1', 'cl5': ' psci_idle=1 psci_cl5=1'}[psci_idle]
++                    else:
++                        cmd += ' ace6_full=1'
++                        cmd += {'off': ' psci_idle=0', 'c4': ' psci_cl5=0', 'cl5': ''}[psci_idle]
++                    cmd += ' fb_idle_probe=3'
++            else:
++                cmd = cmd.replace(' fb_threads=2 ', ' fb_threads=3 ')
++                cmd += ' ace6_perf=1 fb_src_tl=1'
++    if args.boot_dictionaries:
++        cmd += ' ace6_dictionaries=1'
++    if args.profile:
++        cmd += ' gpu_log=1 touch_lat=1'
++    if args.ramlog:
++        require(b'ace6_ramlog' in raw, 'missing PLQ110 RAM diagnostic overlay')
++        cmd += ' ace6_ramlog=1'
++    if args.trace_init:
++        require(b'ace6_gpu_trace' in raw, 'missing init trace overlay')
++        cmd += ' ace6_gpu_trace=1'
++    wifi = None
++    if args.wifi_firmware:
++        for marker in (b'ace6_wifi', b'AnnibaleWLAN', b'ace6-wifi: PERST asserted'):
++            require(marker in raw, f'kernel lacks {marker}')
++        wifi, mac = wifi_firmware(args.wifi_firmware, b'WLFW QDSS config accepted' in raw)
++        if args.wifi_test:
++            require(b'CoreWiFi owns the RAM-only test association' in raw, 'kernel lacks the RAM-only Wi-Fi test hook')
++            if json.loads(args.wifi_test.read_text()).get('scan_frequency') is not None:
++                require(b'ace6-wifi-scan.bin' in raw, 'kernel lacks the RAM-only channel hint')
++        # The Wi-Fi kernel carries the desktop pause, watch and idle-probe defaults.
++        for default in ('adreno8_pause=0', 'adreno8_watch=0', 'adreno8_return=0', 'sample=0', 'fb_idle_probe=3'):
++            cmd = cmd.replace(' ' + default, '')
++        cmd += f' ace6_wifi=1 wifi_mac={mac}'
++        if wifi['bdf'] != 'bdwlan.elf':
++            cmd += ' pcie_bdf=' + wifi['bdf']
++    if args.speaker_firmware:
++        require(b'ace6-speaker: ADSP and GPR ready' in raw, 'kernel lacks the PLQ110 AudioReach speaker path')
++        cmd += ' speaker=1'
++    if battery_geni or args.battery_gpio:
++        require(b'ace6-sn28: sample=' in raw and b'PMIC_RTR_ADSP_APPS' in raw, 'kernel lacks PLQ110 telemetry')
++        if battery_geni:
++            require(b'ace6-sn28: GENI hub S1 controller ready' in raw, 'kernel lacks the PLQ110 GENI path')
++        mode = 2 if args.battery_gpio else 3
++        if args.battery_sdp_qualify or args.battery_sdp_policy:
++            require(b'ace6-battery: SDP qualification' in raw, 'kernel lacks PLQ110 SDP qualification')
++            require(b'ace6-usbtemp: PMK8550 SDAM0' in raw, 'kernel lacks PLQ110 connector ADC')
++            mode = 6
++        if args.battery_sdp_policy:
++            require(b'ace6-ufs: PLQ110 charge CV record' in raw and b'ace6-sn28: AP pack authentication' in raw,
++                    'kernel lacks PLQ110 CV record or pack authentication')
++            mode = 7
++        cmd += f' ace6_battmgr={mode}'
++    cmd = dpu_arguments(cmd, args.dpu, raw)
++    cmd = touch_arguments(cmd, args.fast_touch, raw)
++    has_torch = b'ace6-torch: /dev/hakios-torch ready' in raw
++    torch = has_torch if args.torch is None else args.torch
++    if torch:
++        require(has_torch, 'kernel lacks the PLQ110 flashlight driver')
++        cmd += ' torch=3'
++    if args.battery_usage:
++        cmd = battery_usage_boot_args(cmd, raw)
++    limit = 1023 - len('debug=0x8 ') if args.joint_perf_full else 1022
++    if wifi:
++        limit = 1023 - len('debug=0x8 serial=3 lowdma=0xffffffff lowdma_mb=128 hakios_bar_y=2800 ')
++    require(len(cmd.encode()) <= limit, 'boot arguments exceed init buffer')
++    registry = args.ssc_registry
++    default_registry = P['WORK'] / 'inputs/ace6-ssc.bin'
++    if registry is None and args.ufs_root and default_registry.is_file():
++        registry = default_registry
++    stage = 'ace6-stage1-ramboot'
++    info = json.loads((args.stage1 / (stage + '.json')).read_text())
++    require(info['purpose'] == 'usb-ram-root' and info['image_sha256'] == sha(args.stage1 / (stage + '.img')),
++            'wrong USB stage1')
++    with tempfile.TemporaryDirectory(dir=out.parent) as staging, tempfile.TemporaryDirectory(dir=out.parent) as scratch:
++        target = Path(staging)
++        speaker_firmware = None
++        if args.speaker_firmware:
++            speaker_firmware = Path(scratch) / 'ace6-adsp.bin'
++            speaker_digest = stage_speaker_firmware(args.speaker_firmware, speaker_firmware)
++        if args.boot_dictionaries or speaker_firmware:
++            local_boot = target / root.name
++            size = rebuild_boot(root, system, args.original, Path(scratch), local_boot,
++                                args.boot_dictionaries, speaker_firmware)
++            hashes[root.name] = sha(local_boot)
++            root = out / local_boot.name
++        image = target / 'auxiliary.apfs'
++        graphics, keyboard, symbols, ipa_files = auxiliary(base, args.build, image, Path(scratch),
++                                                args.ufs_root, args.tap_script, args.kernel_taps,
++                                                latency_perf, grouped_io, presentation_perf, delivery_perf,
++                                                args.joint_perf_full,
++                                                (args.wifi_firmware, wifi) if wifi else None, args.original,
++                                                args.wifi_test, ipa, args.trace_screenshot, args.vpu_firmware, torch,
++                                                registry, args.battery_usage)
++        if AMBIENT_LIBRARY in graphics:
++            require(b'TCS3720 HID registry binding' in raw, 'kernel lacks the PLQ110 environment driver')
++        for ext in ('.img', '.json'):
++            shutil.copy2(args.stage1 / (stage + ext), target)
++        identity = target / 'identity.bin'
++        shutil.copyfile(base / identity.name, identity)
++        payload = target / 'ace6-24b156.xnup'
++        subprocess.run([sys.executable, P['COMMON'] / 'arch/arm64/boot/mkpayload.py', '-o', payload,
++                        '--cmdline', cmd, '--rdres', f'{size:x}', f'kernel={kernel}', f'ramdisk={image}',
++                        f'identity={identity}'], check=True)
++        data = payload.read_bytes()
++        require(len(data) <= 60 << 20, 'runtime USB DMA pool overlap')
++        entries = P['payload_entries'](data)
++        require(entries == dict(kernel=raw, ramdisk=image.read_bytes(), identity=identity.read_bytes(),
++                                cmdline=cmd.encode() + b'\0', rdres=f'{size:x}'.encode() + b'\0'), 'XNUP readback')
++        metadata = dict(payload_bytes=len(data), payload_sha256=sha(payload), boot_args=cmd,
++                        entry_bytes={k: len(v) for k, v in entries.items()},
++                        entry_sha256={k: P['digest'](v) for k, v in entries.items()},
++                        kernel_entry=hex(entry), kernel_fixup_segments=fixups, resident_root=os.path.relpath(root, out),
++                        resident_root_bytes=size, resident_root_sha256=hashes[root.name], graphics_sha256=graphics,
++                        graphics_source=sources, graphics_backend='direct-metal', air_imports=symbols,
++                        reflection_header_sha256=abi,
++                        spotlight_sha256=models, system_metallib_sha256=shaders,
++                        keyboard_preferences_sha256=keyboard, hardware_tested=False)
++        if wifi:
++            metadata['wifi_firmware'] = wifi
++            if args.wifi_test:
++                metadata['wifi_test'] = 'ram-only-wpa2'
++            metadata['boot_args'] = cmd.replace(mac, '<factory Wi-Fi address>')
++        if args.speaker_firmware:
++            metadata['speaker_firmware_sha256'] = speaker_digest
++        if AMBIENT_LIBRARY in graphics:
++            metadata['environment'] = {'ssc_registry_sha256': graphics[SSC_REGISTRY],
++                                       'ambient_brightness_sha256': graphics[AMBIENT_LIBRARY]}
++        if args.vpu_firmware:
++            metadata['vpu_firmware_sha256'] = graphics[VPU_FIRMWARE]
++            metadata['video_toolbox'] = 'annibale-iris-v3.5'
++        if ipa_files:
++            metadata['trollstore'] = ipa_files
++        if args.tap_script is not None:
++            metadata['tap_script_sha256'] = sha(args.tap_script)
++            metadata['tap_input_path'] = 'kernel-touch' if args.kernel_taps else 'direct-hid'
++            if args.kernel_taps and args.joint_perf_full:
++                metadata['qualification_probe_sha256'] = sha(HERE / 'PerformanceQualification.c')
++        if args.ufs_scan or args.ufs_root or args.ufs_read_test:
++            metadata.update(ufs_mode=ufs_mode,
++                            system_bytes=system.stat().st_size, system_sha256=hashes[system.name])
++        if args.ufs_root:
++            metadata['system_header_crc32'] = f'{header_crc:08x}'
++            if resource_manifest:
++                metadata['system_resource_manifest_sha256'] = resource_manifest
++        if args.ufs_data:
++            metadata.update(identity_args)
++        if args.ufs_nvram:
++            metadata['nvram_mode'] = 'ufs-chrp'
++        if args.ufs_queue_mutex:
++            metadata['ufs_queue'] = 'xnu-mutex'
++        if joint_perf:
++            metadata['joint_performance'] = dict(display_thread_priority=92, gpu_inflight_limit=8,
++                                                 ufs_dma_batch=True)
++            if wide_perf:
++                metadata['joint_performance'].update(display_dirty_rows=args.joint_perf_extended,
++                    gpu_floor_level=4, backdrop_cache=True, ufs_max_transfer_bytes=256 << 10)
++            if interactive_perf:
++                metadata['joint_performance'].update(cpu_placement='interactive',
++                    ca_filter_merging_default=True, ca_inline_sdfs_default=True, ufs_spin_before_sleep_us=250)
++            if latency_perf:
++                metadata['joint_performance'].update(cpu_placement='per-cluster-interactive', display_threads=3,
++                    touch_poll_us=[2000, 8000], ufs_completion_poll_us=250,
++                    shader_cache=['nir', 'ir3'], display_source_timeline=True)
++            if grouped_io:
++                metadata['joint_performance'].update(display_threads=2, display_source_timeline=False,
++                    cpu_request_cap_mhz=3500, apfs_ufs_metadata_blocks=8, apfs_group_ufs_reads=True,
++                    shader_cache_extra_uid=276, shader_cache_extra_process='WidgetRenderer_Default',
++                    ufs_exit_log_ack=True)
++            if presentation_perf:
++                metadata['joint_performance'].update(ufs_completion_irq=297,
++                    ufs_irq_fallback_poll_us=1000 if delivery_perf else 250, edr_min_scaling_factor=1.0,
++                    shader_cache=['nir', 'ir3', 'stitched-air'])
++            if delivery_perf:
++                metadata['joint_performance'].update(display_pending_poll_ms=8,
++                    display_capture_interval_ms=100, private_pipeline_cache=True)
++            if handoff_perf:
++                metadata['joint_performance'].update(display_pending_poll_ms=4, display_capture_after_swap_release=True,
++                    ufs_irq_first_check_us=250 if args.joint_perf_handoff else 1000,
++                    cpu_restore_get_retries=1, pipeline_replay_usb_statistics=True)
++            if final_perf:
++                metadata['joint_performance'].update(gpu_ifpc_requested=True, ufs_auto_hibern8_requested_ms=50)
++            if args.joint_perf_full:
++                metadata['joint_performance'].update(ufs_async_requested_slots=0 if args.ufs_serialized else 4,
++                    psci_idle_requested=psci_idle != 'off', psci_cl5_requested=psci_idle == 'cl5',
++                    display_idle_probe=3, zone_va_bytes=16 << 30, compressor_boot_limit_bytes=2 << 30)
++        payload.with_suffix('.xnup.json').write_text(json.dumps(metadata, indent=2) + '\n')
++        sums = ''.join(f'{sha(f)}  {f.name}\n' for f in sorted(target.iterdir()))
++        (target / 'SHA256SUMS').write_text(sums)
++        target.rename(out)
++        print('Direct Metal', len(data), metadata['payload_sha256'], 'AIR imports', symbols, 'models', len(models))
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/devices/ace6/mkresident-ios27.py b/devices/ace6/mkresident-ios27.py
+new file mode 100644
+index 0000000..92c14cb
+--- /dev/null
++++ b/devices/ace6/mkresident-ios27.py
+@@ -0,0 +1,191 @@
++#!/usr/bin/env python3
++"""Board additions to common's RAM and UFS 24B156 System images."""
++import importlib.util
++import os
++import plistlib
++import runpy
++import shutil
++import sys
++from pathlib import Path
++
++port = Path(__file__).resolve().parents[2] / 'common'
++spec = importlib.util.spec_from_file_location('mkimage26', port / 'darwin/tools/mkimage27.py')
++common = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(common)
++SPOTLIGHT = ('System/Library/PrivateFrameworks/SpotlightResources.framework/'
++             'RequiredAssets_root.bundle/AssetData/spotlightservices')
++MODELS = ('spotlight_l2', 'spotlight_l3_ios', 'spotlight_l3_ios_v1', 'usr_model')
++PORTRAIT_LIBS = tuple('System/Library/CoreImage/PortraitFilters.cifilter/' + name
++                      for name in ('default.metallib', 'portrait_filters.metallib'))
++# Direct Metal uses the same system shader libraries as the full 24B156 image.
++# The RAM profile selects files explicitly. METAL=1 alone only adds MPS and RenderBox.
++ICON_LIBS = tuple(
++    f'System/Library/{directory}.framework/{name}.metallib'
++    for directory, names in (
++        ('PrivateFrameworks/IconRendering', ('default', 'binary')),
++        ('PrivateFrameworks/CoreUI', ('default',)),
++        ('Frameworks/ImageIO', ('default',)),
++        ('Frameworks/CoreImage', (
++            'CoreImage', 'default', 'ci_filters', 'ci_filters_stitchable', 'ci_stdlib',
++            'ci_stdlib_h', 'ci_stdlib_stitchable', 'ci_stdlib_stitchable_h', 'ci_ubershader',
++            'ci_uberwrapper', 'ci_uberwrapper_bin', 'ubershader_archive_bin', 'coreui_archive_bin',
++            'CIPortraitBlurStitchableV2', 'CIPortraitBlurStitchableV3', 'photo_style_archive_bin',
++            'redeye_repair_archive_bin',
++        )),
++    ) for name in names
++)
++DIRECT_LIBS = PORTRAIT_LIBS + ICON_LIBS
++CHINESE_DIRS = {'zh_CN.lproj', 'zh-Hans.lproj', 'zh_TW.lproj', 'zh_HK.lproj', 'zh-Hant.lproj'}
++LINGUISTIC_DATA = Path('System/Library/LinguisticData')
++LANGUAGE_TABLES = (
++    ('Applications/Preferences.app/Localizable.loctable', 'General'),
++    ('System/Library/CoreServices/SpringBoard.app/SpringBoard.loctable', 'LOW_BATT_TITLE'),
++    ('System/Library/PreferenceBundles/InternationalSettings.bundle/InternationalSettings.loctable',
++     'SUGGESTED_LANGUAGES'),
++    ('System/Library/PrivateFrameworks/UIKitCore.framework/Localizable.loctable',
++     'TEXT_FORMATTING_ALIGN_CENTER'),
++)
++
++
++def stage_dictionaries(root, destination):
++    source = root / LINGUISTIC_DATA
++    destination.mkdir(parents=True, exist_ok=True)
++    for path in source.glob('*.plist'):
++        shutil.copy2(path, destination / path.name)
++    for language in ('root', 'zh', 'zh-Hans', 'en'):
++        bundle = f'RequiredAssets_{language}.bundle'
++        shutil.copytree(source / bundle, destination / bundle, dirs_exist_ok=True)
++    assets = destination / 'RequiredAssets_zh-Hans.bundle/AssetData'
++    for name in ('lexicon.dat', 'syllable.dat', 'sys.dic', 'syllablenew.lm/lm.dat'):
++        if not (assets / name).stat().st_size:
++            raise ValueError(f'Empty Chinese input resource {name}')
++
++
++def stage_chinese_resources(root, work):
++    # Even empty .lproj directories advertise languages in adjacent .loctable files.
++    # Only include resources for bundles selected by common, before installing links.
++    staged = Path('private/var/staged_system_apps')
++    count = 0
++    for parent, dirs, _ in os.walk(root):
++        languages = CHINESE_DIRS.intersection(dirs)
++        dirs[:] = [name for name in dirs if not name.endswith('.lproj')]
++        if not languages:
++            continue
++        rel = Path(parent).relative_to(root)
++        if rel.is_relative_to(staged):
++            rel = Path('Applications') / rel.relative_to(staged)
++        elif rel.is_relative_to('private/var'):
++            continue
++        bundle = work / rel
++        if not bundle.is_dir():
++            continue
++        for name in sorted(languages):
++            source = Path(parent) / name
++            if source.is_symlink():
++                continue
++            shutil.copytree(source, bundle / name, symlinks=True, dirs_exist_ok=True,
++                            ignore=shutil.ignore_patterns('*.a2s'))
++            count += 1
++    print(f'Ace 6: staged {count} Chinese localization directories')
++
++
++def check_localizations(work):
++    for name, key in LANGUAGE_TABLES:
++        table = work / name
++        strings = plistlib.loads(table.read_bytes())
++        for lang in ('en', 'zh_CN'):
++            directory = table.parent / (lang + '.lproj')
++            if not directory.is_dir() or not strings.get(lang, {}).get(key):
++                raise ValueError(f'Missing {lang} localization for {name} ({key})')
++
++
++def keep_direct_libraries(root):
++    libraries = DIRECT_LIBS if '--metal' in sys.argv else PORTRAIT_LIBS
++    for name in libraries:
++        if not (root / name).is_file() or not (root / name).stat().st_size:
++            raise FileNotFoundError(root / name)
++    common.KEPT_FILES += libraries
++    # common applies --prune after selection, including to PortraitFilters.
++    pruned = common.pruned
++    keep = frozenset(libraries)
++    common.pruned = lambda name: name not in keep and pruned(name)
++
++
++def model_files(root):
++    # Keep whole compiled models, including weights and nested submodels.
++    for name in MODELS:
++        directory = root / SPOTLIGHT / (name + '.mlmodelc')
++        if not (directory / 'coremldata.bin').is_file():
++            raise FileNotFoundError(directory)
++        for path in sorted(directory.rglob('*')):
++            if path.is_file() and not path.is_symlink():
++                yield path.relative_to(root).as_posix()
++
++
++def full_ufs_resources():
++    resources = runpy.run_path(str(Path(__file__).with_name('system_resources27.py')))
++    entries = list(resources['system_entries'](Path(common.I)))
++    cache_prefix = resources['CACHE_PATH'] + '/'
++    exclave_prefix = resources['EXCLAVE_PATH'] + '/'
++    work = Path(common.WORK)
++
++    def staging_path(path):
++        for name in ('OS', 'App'):
++            prefix = f'private/preboot/Cryptexes/{name}'
++            if path == prefix or path.startswith(prefix + '/'):
++                return f'System/Cryptexes/{name}' + path[len(prefix):]
++        return path
++
++    def selection(_minimal):
++        # Common installs the native cache itself before moving OS to preboot.
++        return [(staging_path('sbin/launchd' if e.path == 'sbin/launchd.darwin' else e.path), e.source)
++                for e in entries if e.kind == 'file' and not e.path.startswith((cache_prefix, exclave_prefix))]
++
++    def stage_directories():
++        for entry in entries:
++            if entry.kind == 'dir' and not entry.path.startswith(exclave_prefix):
++                dst = work / staging_path(entry.path)
++                dst.mkdir(parents=True, exist_ok=True)
++                shutil.copymode(entry.source, dst)
++        check_localizations(work)
++        return 0
++
++    common.selection = selection
++    common.english_lprojs = stage_directories
++    common.links = lambda _minimal: [(staging_path(e.path), e.target)
++                                     for e in entries if e.kind == 'link'
++                                     and not e.path.startswith(exclave_prefix)]
++    print(f'Ace 6: {len(entries)} original System entries, including all localizations')
++
++
++if __name__ == '__main__':
++    if not os.environ.get('WORK') or not os.environ.get('IOS'):
++        raise SystemExit('Use build-24b156-resident.sh with its temporary work tree')
++    if os.environ.get('ACE6_FULL_UFS') == '1':
++        if '--metal' not in sys.argv or '--native-arm64e' not in sys.argv or '--prune' in sys.argv or '--min' in sys.argv:
++            raise SystemExit('Full UFS System requires native arm64e and --metal')
++        full_ufs_resources()
++    else:
++        common.KEPT_FILES += tuple(model_files(Path(common.ROOT)))
++    if os.environ.get('ACE6_FULL_UFS') != '1' and '--metal' in sys.argv and '--prune' not in sys.argv:
++        english_lprojs = common.english_lprojs
++
++        def localized_bundles():
++            count = english_lprojs()
++            stage_chinese_resources(Path(common.ROOT), Path(common.WORK))
++            check_localizations(Path(common.WORK))
++            stage_dictionaries(Path(common.ROOT), Path(common.WORK) / LINGUISTIC_DATA)
++            return count
++
++        common.english_lprojs = localized_bundles
++    if os.environ.get('ACE6_DIRECT_METAL') == '1':
++        # common's RAM profile includes MPS and RenderBox through METAL=1.
++        # The --metal switch also expands the app and framework resource set.
++        os.environ['METAL'] = '1'
++        keep_direct_libraries(Path(common.ROOT))
++        links = common.links
++        def direct_links(minimal):
++            return links(minimal) + [('System/Library/Extensions/AnnibaleMetal.bundle',
++                                      '/hakios/lib/AnnibaleMetal.bundle')]
++        common.links = direct_links
++    common.main()
+diff --git a/devices/ace6/system_resources27.py b/devices/ace6/system_resources27.py
+new file mode 100644
+index 0000000..791b53e
+--- /dev/null
++++ b/devices/ace6/system_resources27.py
+@@ -0,0 +1,75 @@
++#!/usr/bin/env python3
++"""Map the extracted 24B156 system and Cryptexes to their UFS paths."""
++from dataclasses import dataclass
++import os
++from pathlib import Path
++import stat
++
++
++CACHE_PATH = 'private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld'
++EXCLAVE_PATH = 'private/preboot/Cryptexes/ExclaveOS'
++STAGED_APPS = 'private/var/staged_system_apps/'
++# Common builds board-specific job plists and their cache.
++JOB_PATHS = (
++    'System/Library/LaunchDaemons', 'System/Library/LaunchAngels',
++    'System/Library/NanoLaunchDaemons', 'System/Library/xpc/launchd.plist',
++)
++WALLPAPER_DEFAULT = 'Library/Wallpaper/DefaultWallpapers~iphone.plist'
++
++
++@dataclass(frozen=True)
++class Entry:
++    path: str
++    source: Path
++    kind: str
++    mode: int
++    size: int
++    target: str | None = None
++
++
++def system_entries(ios):
++    root = ios / 'rootfs'
++    observed = set()
++
++    def scan(base, prefix='', rootfs=False):
++        for child in sorted(os.scandir(base), key=lambda item: item.name):
++            path = prefix + child.name
++            if rootfs and (path in JOB_PATHS or path == 'private/var'):
++                continue
++            if child.name.endswith('.a2s') or child.name == '.done':
++                continue
++            if path.startswith(CACHE_PATH + '/') and child.name.endswith('.symbols'):
++                continue
++            source = Path(child.path)
++            info = child.stat(follow_symlinks=False)
++            mode = info.st_mode
++            target = None
++            dest = 'sbin/launchd.darwin' if rootfs and path == 'sbin/launchd' else path
++            if stat.S_ISLNK(mode):
++                kind = 'link'
++                target = os.readlink(source)
++                if target == str(root) or target.startswith(str(root) + '/'):
++                    target = target[len(str(root)):] or '/'
++                if target.startswith('/' + STAGED_APPS):
++                    target = '/Applications/' + target[len(STAGED_APPS) + 1:]
++            elif stat.S_ISDIR(mode):
++                kind = 'dir'
++            elif stat.S_ISREG(mode):
++                kind = 'file'
++            else:
++                raise ValueError(f'Unsupported System input: {source}')
++            if dest in observed:
++                raise ValueError(f'Overlapping System inputs at /{dest}')
++            observed.add(dest)
++            yield Entry(dest, source, kind, stat.S_IMODE(mode), info.st_size, target)
++            if kind == 'dir':
++                yield from scan(source, path + '/', rootfs)
++
++    yield from scan(root, rootfs=True)
++    yield from scan(root / STAGED_APPS, 'Applications/')
++    for name, prefix in (('os', 'private/preboot/Cryptexes/OS'), ('app', 'private/preboot/Cryptexes/App'),
++                         ('exclave', EXCLAVE_PATH)):
++        base = ios / 'cryptex' / name
++        if not os.path.ismount(base.resolve()):
++            raise FileNotFoundError(f'Unpacked 24B156 Cryptex missing: {base}')
++        yield from scan(base, prefix + '/')
+diff --git a/xnu26/files/iokit/Kernel/MiniFramebufferSwap.h b/xnu26/files/iokit/Kernel/MiniFramebufferSwap.h
+index 30d334d..9aeaba3 100644
+--- a/xnu26/files/iokit/Kernel/MiniFramebufferSwap.h
++++ b/xnu26/files/iokit/Kernel/MiniFramebufferSwap.h
+@@ -32,6 +32,13 @@ miniFramebufferSwapPayload(const void * input, uint32_t size)
+ 	if (size == 0x588) {
+ 		return (const uint8_t *) input + 0x48;
+ 	}
++#if defined(ACE6_USER_VA_43)
++	/* iOS 27 (24B156) extends the trailing fields only; the fields read here
++	 * sit at the same offsets. */
++	if (size == 0x6e0) {
++		return (const uint8_t *) input + 0x48;
++	}
++#endif /* ACE6_USER_VA_43 */
+ 	return NULL;
+ }
+ 
+diff --git a/xnu26/files/iokit/Kernel/MiniIOSurface.cpp b/xnu26/files/iokit/Kernel/MiniIOSurface.cpp
+index 8b37a9e..7048724 100644
+--- a/xnu26/files/iokit/Kernel/MiniIOSurface.cpp
++++ b/xnu26/files/iokit/Kernel/MiniIOSurface.cpp
+@@ -474,10 +474,29 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
+ 		format = 'BGRA';
+ 		onePlane = true;
+ 	}
++#if defined(ACE6_USER_VA_43)
++	/*
++	 * iOS 27 (24B156) asks for new GPU surfaces in these two wide formats and reads
++	 * them as plain pixels: make them ordinary BGRA of one plane. Surfaces around
++	 * memory the client already has keep the layout it gave them.
++	 */
++	const bool linearBGRA = (format == '&BGA' || format == '&w3r') &&
++	    !parent && !props->getObject("IOSurfaceAddress") && !props->getObject("IOSurfaceAddressRanges");
++	if (linearBGRA) {
++		format = 'BGRA';
++		onePlane = true;
++	}
++#endif /* ACE6_USER_VA_43 */
+ 	ew = dictNumber(props, "IOSurfaceElementWidth", 1);
+ 	eh = dictNumber(props, "IOSurfaceElementHeight", 1);
+ 	bpe = dictNumber(props, "IOSurfaceBytesPerElement", 0);
+ 	offset = dictNumber(props, "IOSurfaceOffset", 0);
++#if defined(ACE6_USER_VA_43)
++	if (linearBGRA) {
++		ew = eh = 1;
++		bpe = 4;
++	}
++#endif /* ACE6_USER_VA_43 */
+ 	/*
+ 	 * No small cap on width or height: Vision's neural network passes flat tensors as one-row
+ 	 * surfaces millions of pixels wide ('L008', mediaanalysisd), which iOS accepts -- a surface
+@@ -602,6 +621,11 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
+ 		bpe = planeCount ? s->planes[0].bytesPerElement : defaultBytesPerElement(format);
+ 	}
+ 	bpr = dictNumber(props, "IOSurfaceBytesPerRow", 0);
++#if defined(ACE6_USER_VA_43)
++	if (linearBGRA && bpr < (uint64_t) width * 4) {
++		bpr = 0;
++	}
++#endif /* ACE6_USER_VA_43 */
+ 	if (bpr == 0) {
+ 		if (planeCount) {
+ 			bpr = s->planes[0].bytesPerRow;
+diff --git a/xnu26/files/loader_return.c b/xnu26/files/loader_return.c
+index 48cb89a..bfdeb9f 100644
+--- a/xnu26/files/loader_return.c
++++ b/xnu26/files/loader_return.c
+@@ -495,6 +495,13 @@ loader_jump(uint64_t reason, uint64_t code)
+ 	}
+ 
+ 	tcr = __builtin_arm_rsr64("TCR_EL1");
++#if defined(ACE6_USER_VA_43)
++	/* iOS 27 (24B156) runs with a 43-bit EL0 TCR; the loader's return stub
++	 * keeps the original L1 identity map, which needs the 38-bit geometry. */
++	if ((tcr & 63) == 21) {
++		tcr = (tcr & ~63ULL) | 26ULL;
++	}
++#endif /* ACE6_USER_VA_43 */
+ 	t0sz = tcr & 0x3f;
+ 	/* The TTBR0 walk must start at L1 (1 GB per entry) and reach the stub. */
+ 	if (t0sz < 25 || t0sz > 33 || (stub >> (64 - t0sz)) != 0) {

@@ -1,6 +1,8 @@
 # Ace 6 文档
 
-## 1. 当前进展
+[iOS 27.2.1 · 24B156 功能清单](progress/ACE6-24B156.md)
+
+## 1. iOS 26 历史进展
 
 - [真机验证范围](progress/ace6-status.md)
 - [源码迁移与宿主回归](progress/source-migration.md)

@@ -1,0 +1,7 @@
+wait 41
+swipe 50 99 50 32 430
+wait 11
+swipe 84 52 16 52 420
+wait 7
+swipe 16 52 84 52 420
+wait 7

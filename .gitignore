@@ -16,3 +16,13 @@ __pycache__/
 *.pem
 *.key
 .env
+
+# iOS 27
+tools/ios27/*/base/
+tools/ios27/*/ramboot-*/
+tools/ios27/*/run-*/
+*.xnup
+*.apfs
+*.ipsw
+identity.bin
+._*
